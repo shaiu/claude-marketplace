@@ -1,5 +1,5 @@
 {
-  "name": "claude-marketplace",
+  "name": "shaiu-plugins",
   "owner": {
     "name": "Shai Ungar"
   },
@@ -7,10 +7,7 @@
     {
       "name": "ultimate-brain",
       "description": "Work with Thomas Frank's Ultimate Brain Notion template using PARA conventions via the Notion MCP. Encodes the database schema and operational patterns so Claude knows how to capture, file, query, and review tasks/notes/projects/areas without re-deriving the structure each session.",
-      "source": {
-        "source": "path",
-        "path": "./plugins/ultimate-brain"
-      }
+      "source": "./plugins/ultimate-brain"
     }
   ]
 }
