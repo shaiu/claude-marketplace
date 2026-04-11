@@ -19,7 +19,7 @@ A Claude Code skill that teaches Claude how to work with [Thomas Frank's Ultimat
 ## Install via this marketplace
 
 ```bash
-claude plugin marketplace add shaiungar/claude-marketplace
+claude plugin marketplace add shaiu/claude-marketplace
 claude plugin install ultimate-brain
 ```
 

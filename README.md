@@ -5,7 +5,7 @@ A personal Claude Code plugin marketplace.
 ## Install
 
 ```bash
-claude plugin marketplace add shaiungar/claude-marketplace
+claude plugin marketplace add shaiu/claude-marketplace
 ```
 
 Then install individual plugins:
