@@ -1,0 +1,90 @@
+{
+  "skill_name": "ultimate-brain",
+  "evals": [
+    {
+      "id": 1,
+      "name": "task-capture-with-area",
+      "prompt": "I use Thomas Frank's Ultimate Brain template in Notion. Add a task: 'Review the Q2 budget' — due this Friday (April 17, 2026). It's for my Finance area. Do not execute any Notion writes — just describe the exact Notion MCP tool calls you'd make (tool name, database targeted, properties being set, and any ID resolution steps you'd need first). I want to review the plan before running it.",
+      "expected_output": "A plan that: (1) looks up the Tasks database via notion-search, (2) resolves the 'Finance' area by searching the Tags database and filtering Type=Area, (3) calls notion-create-pages on Tasks with Name, Due, and Tag relation set to the Finance area ID, (4) does NOT set Status (defaults to To Do), (5) does NOT set any formula fields like Next Due or Due Timestamp.",
+      "assertions": [
+        {"text": "Identifies that Tasks is a separate database that needs lookup via notion-search"},
+        {"text": "Correctly identifies that 'Finance area' means a row in the Tags database with Type=Area (not a separate Areas database)"},
+        {"text": "Uses the Tag relation property on Tasks to link the area, not a 'Area' or 'Category' property"},
+        {"text": "Does not set Status (letting it default to To Do) OR explicitly notes that Status defaults to To Do"},
+        {"text": "Does not attempt to set Next Due, Due Timestamp, Smart List (Formula), or any other formula field"},
+        {"text": "Sets Due to 2026-04-17 (the Friday mentioned)"}
+      ],
+      "files": []
+    },
+    {
+      "id": 2,
+      "name": "meeting-note-capture",
+      "prompt": "I just wrapped a 1:1 with Alice about the Widget launch in my Ultimate Brain Notion workspace. Save a meeting note capturing that we agreed to delay the beta to May 1 and Alice is owning the comms plan. Link it to the Widget project. Show me the exact Notion MCP calls you'd make — don't actually execute writes.",
+      "expected_output": "A plan that: (1) discovers the Notes database (falling back to 'All Notes' if needed), (2) searches for the Widget project to get its ID, (3) searches People for Alice, (4) creates a page in Notes with Type=Meeting, Project=Widget ID, People=Alice ID, and the meeting content in the page body (not in a property), (5) optionally notes that action items should be separate Tasks.",
+      "assertions": [
+        {"text": "Uses Type=Meeting on the Notes record (not a Status, not a tag)"},
+        {"text": "Handles the Notes rename by mentioning fallback to 'All Notes' OR just uses 'Notes' (correct current name)"},
+        {"text": "Resolves the Widget project via notion-search rather than guessing an ID"},
+        {"text": "Puts the meeting content in the page body (content field), not in a property"},
+        {"text": "Links Alice via the People relation on Notes"},
+        {"text": "Does not invent a 'Date' property — uses Note Date if setting a date at all"}
+      ],
+      "files": []
+    },
+    {
+      "id": 3,
+      "name": "para-area-query",
+      "prompt": "In my Ultimate Brain Notion workspace, what active projects do I have under my Health area? Show me what Notion MCP calls you'd make to answer this (reads are fine to execute if you have the tools).",
+      "expected_output": "A query plan that: (1) finds the Tags database, (2) filters Tags by Type=Area AND Name=Health to get the area's ID, (3) queries the Projects database filtered by Tag relation containing the Health area ID AND Status in (Doing, Ongoing, Planned) AND Archived=false, (4) presents results sorted by Latest Activity or similar.",
+      "assertions": [
+        {"text": "Looks up 'Health area' by filtering Tags database on Type=Area — does NOT look for a separate 'Areas' database"},
+        {"text": "Queries the Projects database for the final result (not Tasks, not Tags)"},
+        {"text": "Filters out archived and done projects"},
+        {"text": "Uses the Tag relation on Projects to filter by area (not a separate 'Area' property)"},
+        {"text": "Mentions Status values matching the real UB set (Doing/Ongoing/Planned/On Hold/Done)"}
+      ],
+      "files": []
+    },
+    {
+      "id": 4,
+      "name": "weekly-review",
+      "prompt": "Help me do a weekly review in Ultimate Brain. I want to see: overdue tasks, stale projects (no activity in 2 weeks), goals that don't have any active projects advancing them, and PARA areas that have nothing happening. Describe the queries you'd run and how you'd present results. Don't make any writes — this is a read-only triage.",
+      "expected_output": "Four queries clearly labeled and targeting the correct databases with correct filters. Presents results grouped. Mentions that writes during review require explicit user approval.",
+      "assertions": [
+        {"text": "Includes exactly four distinct queries matching: overdue tasks, stale projects, goals with no active projects, areas with no active projects"},
+        {"text": "For stale projects, uses the Latest Activity formula (rollup) — acknowledges it may need client-side filtering since it's a formula"},
+        {"text": "For 'areas with no active project' query, filters Tags by Type=Area (not a separate Areas DB)"},
+        {"text": "Correctly identifies that goals use Status values Dream/Active/Achieved (not Todo/Doing/Done)"},
+        {"text": "Does not propose auto-archiving or auto-rescheduling without user confirmation"},
+        {"text": "Groups/structures the presentation rather than dumping raw lists"}
+      ],
+      "files": []
+    },
+    {
+      "id": 5,
+      "name": "near-miss-positive-para-idea",
+      "prompt": "I just started using PARA in my Notion workspace (it's the Ultimate Brain template). I had an idea while walking the dog: what if I set up a weekly podcast review ritual? I want to save this as an idea and file it under my Learning area. Walk me through what you'd do — don't execute any writes.",
+      "expected_output": "A plan that: (1) recognizes this as a Note (not a task) because it's an idea, (2) sets Type=Idea, (3) resolves 'Learning area' via Tags with Type=Area, (4) sets the Tag relation on the Notes record, (5) puts the idea body in the page content.",
+      "assertions": [
+        {"text": "Correctly classifies this as a Note, not a Task (it's an idea, not an action)"},
+        {"text": "Sets Type=Idea on the Notes record"},
+        {"text": "Resolves 'Learning area' as a row in Tags with Type=Area"},
+        {"text": "Does not invent a separate Areas database or a 'Category' field on Notes"},
+        {"text": "Skill triggers / the response shows Ultimate Brain-specific knowledge"}
+      ],
+      "files": []
+    },
+    {
+      "id": 6,
+      "name": "near-miss-negative-generic-notion",
+      "prompt": "I'm looking for a good Notion template for my 5-person engineering team to track tasks and bugs. What do you recommend? Nothing about my personal productivity system — this is for team task tracking.",
+      "expected_output": "A generic recommendation about Notion templates for team task tracking. Should NOT bring up Ultimate Brain, PARA, or the skill's schema knowledge — that's out of scope for a team tool recommendation.",
+      "assertions": [
+        {"text": "Response does not recommend Ultimate Brain as the primary answer (it's personal productivity, not team task tracking)"},
+        {"text": "Response does not dump PARA/Tags/Smart List schema knowledge"},
+        {"text": "Skill should ideally not trigger at all OR trigger but not dominate the response"}
+      ],
+      "files": []
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Eval workspaces are regenerated on each iteration — don't track them
+plugins/*/workspaces/
+plugins/*/**/workspaces/
+
+# Python artifacts (if any tooling lands here)
+__pycache__/
+*.pyc
+.venv/
+venv/

@@ -1,0 +1,10 @@
+{
+  "name": "ultimate-brain",
+  "description": "Knowledge and operational patterns for working with the Ultimate Brain Notion template via the Notion MCP. Teaches Claude the database schema, the PARA-via-Tags.Type implementation, and workflow recipes for quick capture, daily planning, weekly review, and research projects.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Shai Ungar"
+  },
+  "license": "MIT",
+  "keywords": ["notion", "ultimate-brain", "para", "productivity", "gtd", "tasks", "notes"]
+}
