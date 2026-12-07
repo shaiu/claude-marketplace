@@ -1,4 +1,5 @@
-"""Tests for sync_plan.py. Each test runs the real script with a fake `gh` on PATH.
+"""Tests for the sync scripts. Each test saves Notion replies through the real hook, then runs the
+real script with a fake `gh` on PATH.
 
 Run: python3 -m unittest discover -s plugins/sdlc/tests
 """
@@ -12,7 +13,13 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "sync_plan.py"
+PLUGIN = Path(__file__).resolve().parent.parent
+SCRIPT = PLUGIN / "scripts" / "sync_plan.py"
+HOOK = PLUGIN / "scripts" / "replies.py"
+SESSION = "11111111-2222-3333-4444-555555555555"
+QUERY = "mcp__any_notion__notion-query-data-sources"
+FETCH = "mcp__any_notion__notion-fetch"
+UPDATE = "mcp__any_notion__notion-update-page"
 TODAY = date.today().isoformat()
 APP = "owner/app"
 TOOLS = "owner/tools"
@@ -110,6 +117,25 @@ def pr(number, head, state="OPEN", draft=False, base="main", fork=False):
     }
 
 
+EPIC = page(999)
+
+
+def epic_row(tickets, number=3, status="In progress", url=EPIC):
+    row = {"url": url, "Epic": "An epic", "Epic ID": str(number), "Status": status}
+    if tickets:
+        row["Tickets"] = json.dumps(tickets)
+    return row
+
+
+def page_reply(url, source, properties, lines=(), **extra):
+    content = ("<content>\n%s\n</content>" % "\n".join(lines) if lines
+               else "<blank-page>This page is blank and has no content.</blank-page>")
+    text = ('<page url="%s">\n<ancestor-path>\n<parent-data-source url="%s" name="x"/>\n'
+            "</ancestor-path>\n<properties>\n%s\n</properties>\n%s\n</page>"
+            % (url, source, json.dumps(properties, ensure_ascii=False), content))
+    return dict({"metadata": {"type": "page"}, "url": url + "?pvs=204", "text": text}, **extra)
+
+
 def link(number, repo=APP):
     return "https://github.com/%s/pull/%d" % (repo, number)
 
@@ -129,6 +155,7 @@ class Harness(unittest.TestCase):
         self.calls_file = self.root / "calls"
         self.calls_file.write_text("")
         self.world_file = self.root / "world.json"
+        self.data = self.root / "plugin-data"
         self.env = dict(
             os.environ,
             PATH="%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"]),
@@ -141,39 +168,97 @@ class Harness(unittest.TestCase):
     def write_config(self, config):
         (self.repo / ".claude" / "sdlc.json").write_text(json.dumps(config))
 
-    def run_script(self, command, stdin="", cwd=None):
+    def run_script(self, *args, cwd=None):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), command],
-            input=stdin,
+            [sys.executable, str(SCRIPT), *args],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             cwd=str(cwd or self.repo),
             env=self.env,
         )
 
-    def snapshot(self, tickets, log=(), **extra):
-        snap = {
-            "epic": {"number": 3, "url": page(999), "tickets": [t["url"] for t in tickets]},
-            "has_more": False,
-            "tickets": tickets,
-            "dependencies": [],
-            "log": list(log),
-        }
-        snap.update(extra)
-        return snap
+    def sync(self, *args):
+        return self.run_script(*args, "--data", str(self.data), "--session", SESSION)
 
-    def run_plan(self, snap, prs=(), tools_prs=(), branches=None, fail=False):
+    def begin(self):
+        result = self.sync("begin")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    # --- what Claude Code hands the hook after each Notion call ---
+
+    def hook(self, tool, tool_input, reply, session=SESSION):
+        payload = {
+            "session_id": session,
+            "transcript_path": str(self.root / "project" / (session + ".jsonl")),
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "tool_response": reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False),
+        }
+        done = subprocess.run([sys.executable, str(HOOK)],
+                              input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                              capture_output=True, env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def query(self, view, rows, cursor=None, next_cursor=None, properties=None):
+        data = {"mode": "view", "view_url": CONFIG["notion"][view + "View"], "page_size": 100}
+        if cursor:
+            data["start_cursor"] = cursor
+        if properties is not None:
+            data["filter_properties"] = properties
+        reply = {"results": rows, "has_more": bool(next_cursor)}
+        if next_cursor:
+            reply["next_cursor"] = next_cursor
+        self.hook(QUERY, {"data": data}, reply)
+
+    def fetch_epic(self, tickets, log=(), **extra):
+        properties = {"Epic": "An epic", "Epic ID": "EPIC-3", "Status": "In progress"}
+        if tickets:
+            properties["Tickets"] = tickets
+        self.hook(FETCH, {"id": EPIC},
+                  page_reply(EPIC, CONFIG["notion"]["epics"], properties, log, **extra))
+
+    def fetch_ticket(self, row):
+        self.hook(FETCH, {"id": row["url"]},
+                  page_reply(row["url"], CONFIG["notion"]["tickets"], row))
+
+    def write(self, url):
+        self.hook(UPDATE, {"page_id": url, "command": "update_properties"}, {"page_id": url})
+
+    def read_all(self, tickets, log=(), epic_tickets=None, hidden=()):
+        """The three reads of a normal run. `hidden` rows are in the epic but not in the view."""
+        rows = [dict({"Epic": json.dumps([EPIC])}, **row) for row in tickets]
+        urls = [row["url"] for row in tickets] if epic_tickets is None else epic_tickets
+        self.query("epics", [epic_row(urls)])
+        self.query("tickets", [row for row in rows if row["url"] not in hidden])
+        self.fetch_epic(urls, log)
+
+    def world(self, prs=(), tools_prs=(), branches=None, fail=False):
         self.world_file.write_text(json.dumps({
             "prs": {APP: list(prs), TOOLS: list(tools_prs)},
             "branches": branches or {},
             "fail": fail,
         }))
-        return self.run_script("plan", json.dumps(snap))
 
-    def plan(self, tickets, log=(), **world):
-        result = self.run_plan(self.snapshot(tickets, log), **world)
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def attempt(self, tickets, log=(), epic_tickets=None, hidden=(), **world):
+        self.world(**world)
+        self.begin()
+        self.read_all(tickets, log, epic_tickets, hidden)
+        return self.sync("plan", "3")
+
+    def planned(self):
+        result = self.sync("plan", "3")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         return json.loads(result.stdout)
+
+    def plan(self, tickets, log=(), **kwargs):
+        result = self.attempt(tickets, log, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return json.loads(result.stdout)
+
+    def need(self, result):
+        self.assertEqual(result.returncode, 3, result.stderr + result.stdout)
+        return " | ".join(json.loads(result.stdout)["need"])
 
     def changes(self, plan):
         return {c["ticket"]: c["set"] for c in plan["changes"]}
@@ -346,21 +431,24 @@ class Dependencies(Harness):
 
     def test_the_encoded_string_wrapped_in_a_list_still_works(self):
         tickets = [ticket(1, "In progress"), ticket(2, "Refined", Depends_on=[depends(1)])]
-        snap = self.snapshot(tickets)
-        snap["epic"]["tickets"] = [json.dumps([t["url"] for t in tickets])]
-        result = self.run_plan(snap)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["changes"], [])
+        plan = self.plan(tickets, epic_tickets=[json.dumps([t["url"] for t in tickets])])
+        self.assertEqual(plan["changes"], [])
 
-    def test_a_dependency_outside_the_epic_must_be_supplied(self):
-        tickets = [ticket(2, "Refined", Depends_on=depends(50))]
-        result = self.run_plan(self.snapshot(tickets))
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"need": [page(50)]})
+    def test_a_dependency_in_another_epic_is_taken_from_the_view(self):
+        mine = ticket(2, "Refined", Depends_on=depends(50))
+        theirs = ticket(50, "Done", Epic=json.dumps([page(888)]))
+        self.world()
+        self.begin()
+        self.query("epics", [epic_row([mine["url"]])])
+        self.query("tickets", [dict(mine, Epic=json.dumps([EPIC])), theirs])
+        self.fetch_epic([mine["url"]])
+        self.assertEqual(self.changes(self.planned()), {"TKT-2": {"Status": "Ready"}})
 
-        result = self.run_plan(self.snapshot(tickets, dependencies=[ticket(50, "Done")]))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.changes(json.loads(result.stdout)), {"TKT-2": {"Status": "Ready"}})
+    def test_a_dependency_the_view_hides_must_be_fetched(self):
+        result = self.attempt([ticket(2, "Refined", Depends_on=depends(50))])
+        self.assertIn(page(50), self.need(result))
+        self.fetch_ticket(ticket(50, "Done", Epic=[page(888)]))
+        self.assertEqual(self.changes(self.planned()), {"TKT-2": {"Status": "Ready"}})
 
 
 class EpicPageLog(Harness):
@@ -461,53 +549,44 @@ class EpicPageLog(Harness):
 
 class FailingSafe(Harness):
     def test_a_github_failure_produces_no_plan(self):
-        result = self.run_plan(self.snapshot([ticket(1, "Ready")]), fail=True)
+        result = self.attempt([ticket(1, "Ready")], fail=True)
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertIn("502", result.stderr)
         self.assertIn("TKT-1", result.stderr)
 
     def test_a_failure_while_writing_a_line_names_the_ticket(self):
-        result = self.run_plan(self.snapshot([ticket(4, "Done", PR=link(7))]), fail=True)
+        result = self.attempt([ticket(4, "Done", PR=link(7))], fail=True)
         self.assertEqual(result.returncode, 2)
         self.assertIn("TKT-4", result.stderr)
 
     def test_non_english_titles_survive_a_non_utf8_terminal(self):
         self.env["PYTHONIOENCODING"] = "ascii"
-        self.world_file.write_text(json.dumps({"prs": {}}))
-        snap = json.dumps(self.snapshot([ticket(1, "Done", Ticket="\u05d1\u05d3\u05d9\u05e7\u05d4")]),
-                          ensure_ascii=False)
-        result = subprocess.run([sys.executable, str(SCRIPT), "plan"], input=snap.encode("utf-8"),
-                                capture_output=True, cwd=str(self.repo), env=self.env)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("\u05d1\u05d3\u05d9\u05e7\u05d4", result.stdout.decode("utf-8"))
+        self.env["LC_ALL"] = "C"
+        plan = self.plan([ticket(1, "Done", Ticket="\u05d1\u05d3\u05d9\u05e7\u05d4")])
+        self.assertIn("\u05d1\u05d3\u05d9\u05e7\u05d4", plan["lines"][0])
 
-    def test_a_partial_query_result_is_refused(self):
-        result = self.run_plan(self.snapshot([ticket(1)], has_more=True))
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("has_more", result.stderr)
+    def test_a_ticket_the_view_hides_is_asked_for(self):
+        result = self.attempt([ticket(1), ticket(2)], hidden=[page(2)])
+        self.assertIn(page(2), self.need(result))
+        self.fetch_ticket(ticket(2, "In review", Epic=[EPIC]))
+        self.world(prs=[pr(7, "epic-3/k2", "MERGED")])
+        self.assertEqual(self.changes(self.planned())["TKT-2"]["Status"], "Done")
 
-    def test_a_ticket_dropped_while_copying_is_noticed(self):
-        snap = self.snapshot([ticket(1), ticket(2)])
-        snap["tickets"] = snap["tickets"][:1]
-        result = self.run_plan(snap)
-        self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {"need": [page(2)]})
-
-    def test_a_row_from_another_epic_is_refused(self):
-        # a view returns every epic's tickets, so the wrong row can be copied
-        mine = ticket(1, Epic=json.dumps([page(999)]))
+    def test_another_epics_tickets_are_left_alone(self):
+        mine = ticket(1, Epic=json.dumps([EPIC]))
         theirs = ticket(2, "In review", Epic=json.dumps([page(888)]))
-        snap = self.snapshot([mine, theirs])
-        snap["epic"]["tickets"] = [mine["url"]]
-        result = self.run_plan(snap)
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("TKT-2", result.stderr)
+        self.world(prs=[pr(7, "epic-3/k2", "MERGED")])
+        self.begin()
+        self.query("epics", [epic_row([mine["url"]])])
+        self.query("tickets", [mine, theirs])
+        self.fetch_epic([mine["url"]])
+        self.assertEqual(self.planned()["changes"], [])
 
     def test_a_row_without_a_status_is_refused(self):
         row = ticket(1)
         del row["Status"]
-        result = self.run_plan(self.snapshot([row]))
+        result = self.attempt([row])
         self.assertEqual(result.returncode, 2)
         self.assertIn("Status", result.stderr)
 
@@ -515,6 +594,199 @@ class FailingSafe(Harness):
         plan = self.plan([ticket(1, "Parked")], prs=[pr(7, "epic-3/k1", "MERGED")])
         self.assertEqual(plan["changes"], [])
         self.assert_warns(plan, "TKT-1", "Parked")
+
+
+class SavedReplies(Harness):
+    """The script reads what Notion returned, saved by the hook, and nothing typed by the model."""
+
+    def saved(self):
+        return [p for p in self.data.rglob("*") if p.is_file()]
+
+    def test_nothing_is_saved_when_no_sync_is_running(self):
+        self.read_all([ticket(1)])
+        self.assertEqual(self.saved(), [])
+
+    def test_another_session_is_not_saved(self):
+        self.begin()
+        before = len(self.saved())
+        self.hook(UPDATE, {"page_id": page(1)}, {}, session="99999999-0000-0000-0000-000000000000")
+        self.assertEqual(len(self.saved()), before)
+
+    def test_other_databases_and_views_are_not_saved(self):
+        self.begin()
+        before = len(self.saved())
+        self.hook(QUERY, {"data": {"mode": "view", "view_url": "https://app.notion.com/p/x?v=77"}},
+                  {"results": [], "has_more": False})
+        self.hook(QUERY, {"data": {"mode": "sql", "query": "SELECT 1"}}, {"results": []})
+        self.hook(FETCH, {"id": page(5)}, page_reply(page(5), "collection://diary", {"a": "b"}))
+        self.hook(FETCH, {"id": "x"}, "not a page")
+        self.assertEqual(len(self.saved()), before)
+
+    def test_the_hook_never_fails_the_tool_call(self):
+        done = subprocess.run([sys.executable, str(HOOK)], input=b"not json", capture_output=True,
+                              env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
+        self.assertEqual((done.returncode, done.stdout), (0, b""))
+
+    def test_a_plan_without_begin_is_refused(self):
+        result = self.sync("plan", "3")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("begin", result.stderr)
+
+    def test_a_plan_before_any_read_says_what_to_read(self):
+        self.begin()
+        self.assertIn(CONFIG["notion"]["epicsView"], self.need(self.sync("plan", "3")))
+        self.query("epics", [epic_row([page(1)])])
+        wanted = self.need(self.sync("plan", "3"))
+        self.assertIn(CONFIG["notion"]["ticketsView"], wanted)
+        self.assertIn(EPIC, wanted)
+
+    def test_a_new_run_forgets_the_previous_runs_reads(self):
+        self.plan([ticket(1)])
+        self.begin()
+        self.assertIn(CONFIG["notion"]["ticketsView"], self.need(self.sync("plan", "3")))
+
+    def test_after_a_write_older_reads_are_refused(self):
+        before = [ticket(1, "Ready")]
+        world = {"prs": [pr(7, "epic-3/k1")]}
+        first = self.plan(before, **world)
+        self.assertIsNone(first["verified"])
+        self.write(page(1))
+        wanted = self.need(self.sync("plan", "3"))
+        self.assertIn(CONFIG["notion"]["ticketsView"], wanted)
+        self.assertIn(EPIC, wanted)
+
+    def test_verified_comes_from_what_notion_returns_after_the_write(self):
+        world = {"prs": [pr(7, "epic-3/k1")]}
+        self.plan([ticket(1, "Ready")], **world)
+        self.write(page(1))
+        self.read_all([ticket(1, "Ready")])          # the write did not land
+        self.assertIs(self.planned()["verified"], False)
+        self.read_all([ticket(1, "In review", PR=link(7))])
+        self.assertIs(self.planned()["verified"], True)
+
+    def test_a_write_to_another_epic_verifies_nothing_here(self):
+        self.plan([ticket(1)])
+        self.write(page(4242))
+        self.read_all([ticket(1)])
+        self.assertIsNone(self.planned()["verified"])
+
+    def test_an_old_read_is_not_used(self):
+        self.plan([ticket(1)])
+        for path in self.saved():
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if "at" in record:
+                record["at"] -= 3600 * 10 ** 9
+                path.write_text(json.dumps(record), encoding="utf-8")
+        self.assertIn(CONFIG["notion"]["ticketsView"], self.need(self.sync("plan", "3")))
+
+    def test_every_page_of_the_view_is_needed(self):
+        one, two = ticket(1, "In review"), ticket(2, "In review")
+        urls = [one["url"], two["url"]]
+        self.world(prs=[pr(7, "epic-3/k1", "MERGED"), pr(8, "epic-3/k2", "MERGED")])
+        self.begin()
+        self.query("epics", [epic_row(urls)])
+        self.query("tickets", [dict(one, Epic=json.dumps([EPIC]))], next_cursor="abc")
+        self.fetch_epic(urls)
+        self.assertIn("abc", self.need(self.sync("plan", "3")))
+        self.query("tickets", [dict(two, Epic=json.dumps([EPIC]))], cursor="abc")
+        self.assertEqual(sorted(self.changes(self.planned())), ["TKT-1", "TKT-2"])
+
+    def test_a_read_that_left_out_a_needed_property_is_refused(self):
+        self.plan([ticket(1)])
+        self.query("tickets", [], properties=["Ticket", "Ticket ID", "Status"])
+        self.begin()
+        self.query("epics", [epic_row([page(1)])])
+        self.query("tickets", [ticket(1)], properties=["Ticket", "Ticket ID", "Status", "Type",
+                   "Key", "Repo", "Branch", "PR", "Depends on", "Epic"])
+        self.fetch_epic([page(1)])
+        self.assertIn("Hold until", self.need(self.sync("plan", "3")))
+
+    def test_a_reply_too_big_for_claude_is_read_from_the_file_it_was_saved_to(self):
+        self.begin()
+        folder = self.root / "project" / SESSION / "tool-results"
+        folder.mkdir(parents=True)
+        saved = folder / "mcp-notion-query-1.txt"
+        saved.write_text(json.dumps({"results": [epic_row([])], "has_more": False}), encoding="utf-8")
+        data = {"mode": "view", "view_url": CONFIG["notion"]["epicsView"]}
+        self.hook(QUERY, {"data": data},
+                  "Error: result (99,999 characters) exceeds maximum allowed tokens. Output has "
+                  "been saved to %s.\nFormat: JSON" % saved)
+        result = self.sync("epics")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_a_named_file_outside_the_session_folder_is_not_read(self):
+        self.begin()
+        outside = self.root / "elsewhere" / "tool-results"
+        outside.mkdir(parents=True)
+        (outside / "x.txt").write_text(json.dumps({"results": [], "has_more": False}))
+        data = {"mode": "view", "view_url": CONFIG["notion"]["epicsView"]}
+        self.hook(QUERY, {"data": data}, "Output has been saved to %s." % (outside / "x.txt"))
+        self.assertIn(CONFIG["notion"]["epicsView"], self.need(self.sync("epics")))
+
+    def test_a_truncated_epic_page_stops(self):
+        self.world()
+        self.begin()
+        self.query("epics", [epic_row([page(1)])])
+        self.query("tickets", [ticket(1, Epic=json.dumps([EPIC]))])
+        self.fetch_epic([page(1)], ["- a line"], unknown_block_ids=["abc"])
+        result = self.sync("plan", "3")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("truncated", result.stderr)
+
+    def test_an_epic_the_view_does_not_show_stops(self):
+        self.begin()
+        self.query("epics", [epic_row([], number=8)])
+        result = self.sync("plan", "3")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("EPIC-3", result.stderr)
+
+    def test_epics_lists_the_open_ones_that_have_tickets(self):
+        self.begin()
+        self.query("epics", [
+            epic_row([page(1)], number=1, url=page(101)),
+            epic_row([page(2)], number=2, status="Done", url=page(102)),
+            epic_row([], number=4, url=page(104)),
+            epic_row([page(3)], number=5, status="Dropped", url=page(105)),
+        ])
+        result = self.sync("epics")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [{"epic": 1, "url": page(101)}])
+
+    def test_when_views_cannot_be_queried_the_pages_are_enough(self):
+        self.world(prs=[pr(7, "epic-3/k1", "MERGED")])
+        self.begin()
+        self.assertIn("EPIC-3", self.need(self.sync("plan", "3", "--without-views")))
+        self.fetch_epic([page(1)])
+        self.assertIn(page(1), self.need(self.sync("plan", "3", "--without-views")))
+        self.fetch_ticket(ticket(1, "In review", Epic=[EPIC]))
+        result = self.sync("plan", "3", "--without-views")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(self.changes(json.loads(result.stdout))["TKT-1"]["Status"], "Done")
+
+    def test_a_run_too_old_to_save_anything_says_to_begin_again(self):
+        self.plan([ticket(1)])
+        run = self.data / "runs" / SESSION / "run.json"
+        record = json.loads(run.read_text(encoding="utf-8"))
+        record["started"] -= 3600 * 10 ** 9
+        run.write_text(json.dumps(record), encoding="utf-8")
+        result = self.sync("plan", "3")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("begin", result.stderr)
+
+    def test_end_removes_what_was_saved(self):
+        self.plan([ticket(1)])
+        self.assertEqual(self.sync("end").returncode, 0)
+        self.assertEqual(self.saved(), [])
+        self.assertEqual(self.sync("plan", "3").returncode, 2)
+
+    def test_the_plugin_declares_the_hook_for_the_three_notion_tools(self):
+        hooks = json.loads((PLUGIN / "hooks" / "hooks.json").read_text())["hooks"]["PostToolUse"]
+        matcher, command = hooks[0]["matcher"], hooks[0]["hooks"][0]["command"]
+        self.assertIn("replies.py", command)
+        for tool in (QUERY, FETCH, UPDATE, "mcp__plugin_x__notion-fetch"):
+            self.assertRegex(tool, matcher)
+        for tool in ("Bash", "Read", "mcp__any_notion__notion-search"):
+            self.assertNotRegex(tool, matcher)
 
 
 class Config(Harness):

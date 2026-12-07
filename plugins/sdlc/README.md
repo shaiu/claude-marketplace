@@ -12,9 +12,12 @@ This version has one skill, `/sdlc:sync`. It brings ticket statuses and the epic
 | Reads from GitHub | Pull requests and branch names, only in the repos your config lists |
 | Writes to Notion | A ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page |
 | Writes to GitHub | Nothing |
+| Keeps on your machine | While a sync runs, Notion's replies about your two databases, in the plugin's data folder. Deleted when the run ends |
 | Never | Merges, deploys, runs a runbook step, deletes or archives, or changes an epic's properties |
 
-The rules that decide each change are code (`scripts/sync_plan.py`, with tests). Claude reads Notion, passes the rows to the script and writes what the script lists. Those two copying steps are done by the model, not enforced by code.
+The rules that decide each change are code (`scripts/sync_plan.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
+
+The hook runs after Notion queries, page fetches and page updates (and any other tool whose name ends the same way). Unless a sync is open in that session it does nothing. It saves only replies about the two databases in your config.
 
 It runs only when you type it.
 
@@ -23,6 +26,7 @@ It runs only when you type it.
 - Your own Notion connection in Claude Code, able to query a database view. Any way of connecting works; the plugin ships none.
 - The two databases described in [references/notion-model.md](references/notion-model.md).
 - The GitHub CLI (`gh`), signed in with access to every repo in your config.
+- Hooks allowed to run. With hooks turned off, sync stops without writing.
 - Python 3.9 or newer.
 
 ## Install, per project
@@ -78,6 +82,8 @@ The pull request is the one in the ticket's `PR` field. If that is empty, it is 
 ## Limits
 
 - Sync reads the whole tickets view, 100 rows at a time, so a run costs more as the database grows.
+- If a run is interrupted, its saved replies stay in the plugin's data folder until a later sync clears them (at once in the same session, after a day otherwise).
+- After installing or updating the plugin, restart Claude Code so the hook is loaded.
 - It reads through saved views because Notion's other query modes share a small workspace-wide allowance on many plans.
 - `Held` relies on draft pull requests, which GitHub does not offer on every plan for private repositories.
 

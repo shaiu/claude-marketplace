@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Decide what /sdlc:sync changes in Notion. Reads GitHub through `gh`; writes nothing.
 
-    sync_plan.py config          print the repo's validated .claude/sdlc.json
-    sync_plan.py plan < snapshot print the changes for one epic
+    sync_plan.py config   print the repo's validated .claude/sdlc.json
+    sync_plan.py begin    open a run: from now on the hook saves Notion's replies
+    sync_plan.py epics    the epics a run with no argument covers
+    sync_plan.py plan N   the changes for EPIC-N, from the saved replies
+                          (--without-views: from fetched pages only)
+    sync_plan.py end      close the run and delete what was saved
 
-Exit codes: 0 ok, 2 stop (nothing to apply), 3 the snapshot lacks the pages in {"need": [...]}.
+All but `config` take --data <plugin data folder> --session <session id>.
+Exit codes: 0 ok, 2 stop (nothing to apply), 3 Notion must first be read as {"need": [...]} says.
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 import subprocess
@@ -16,8 +22,10 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+import replies
+from replies import MARKER, Need, Stop, page_id, relation
+
 CONFIG_PATH = ".claude/sdlc.json"
-MARKER = "/sdlc:sync"
 STATUSES = ("Backlog", "Refined", "Ready", "In progress", "In review", "Held", "Done", "Dropped")
 CLOSED_STATUSES = ("Done", "Dropped")
 NOT_STARTED = ("Backlog", "Refined", "Ready")
@@ -26,16 +34,6 @@ BRANCH_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.))*")
 PR_URL = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)/?")
 SAYS_MERGED = re.compile(r"(?<!not )(?<!n't )\bmerged\b", re.IGNORECASE)
 PR_FIELDS = "number,url,state,isDraft,baseRefName,headRefName,isCrossRepository,mergedAt"
-
-
-class Stop(Exception):
-    """Something is wrong enough that nothing should be written."""
-
-
-class Need(Exception):
-    def __init__(self, urls):
-        super().__init__(urls)
-        self.urls = urls
 
 
 # --- config ------------------------------------------------------------------
@@ -133,28 +131,6 @@ def pick_pr(prs, default_branch):
 
 # --- snapshot ----------------------------------------------------------------
 
-def page_id(url):
-    compact = str(url).split("?")[0].rstrip("/").replace("-", "").lower()
-    found = re.search(r"[0-9a-f]{32}$", compact)
-    if not found:
-        raise Stop("Not a Notion page URL: %r" % url)
-    return found.group(0)
-
-
-def relation(value):
-    """Page URLs from a relation: a list, that list encoded in a string, or either nested."""
-    if not value:
-        return []
-    if isinstance(value, str):
-        if not value.lstrip().startswith("["):
-            return [value]
-        try:
-            value = json.loads(value)
-        except ValueError:
-            raise Stop("Not a list of page URLs: %r" % value)
-    return [url for item in value for url in relation(item)]
-
-
 class Ticket:
     def __init__(self, row):
         for name in ("url", "Ticket ID", "Ticket", "Status"):
@@ -176,34 +152,14 @@ class Ticket:
         self.original_pr = self.pr = str(row.get("PR") or "").strip()
         self.hold = str(row.get("Hold until") or "").strip()
         self.depends = relation(row.get("Depends on"))
-        self.epics = relation(row.get("Epic"))
         self.found = None  # the pull request this run looked at
         self.why = []
 
 
 def read_snapshot(snapshot):
-    epic = snapshot.get("epic") or {}
-    if not isinstance(epic.get("number"), int):
-        raise Stop('"epic.number" must be the epic\'s number')
-    if snapshot.get("has_more") is not False:
-        raise Stop('"has_more" must be false: the plan needs every ticket of the epic, '
-                   "and a partial query result is not enough.")
-    tickets = sorted((Ticket(row) for row in snapshot.get("tickets") or []),
-                     key=lambda t: t.number)
-    for ticket in tickets:
-        if ticket.epics and page_id(epic.get("url")) not in map(page_id, ticket.epics):
-            raise Stop("%s is not a ticket of this epic; it belongs in \"dependencies\" or "
-                       "nowhere." % ticket.name)
-    outside = [Ticket(row) for row in snapshot.get("dependencies") or []]
-    known = {t.id: t for t in outside + tickets}
-
-    wanted = relation(epic.get("tickets"))
-    for ticket in tickets:
-        wanted += ticket.depends
-    missing = {page_id(url): url for url in wanted if page_id(url) not in known}
-    if missing:
-        raise Need(sorted(missing.values()))
-    return epic["number"], tickets, known
+    tickets = sorted((Ticket(row) for row in snapshot["tickets"]), key=lambda t: t.number)
+    outside = [Ticket(row) for row in snapshot["dependencies"]]
+    return snapshot["epic"]["number"], tickets, {t.id: t for t in outside + tickets}
 
 
 # --- rules -------------------------------------------------------------------
@@ -394,7 +350,7 @@ def make_plan(config, snapshot, today):
             run.promote(current, known)
     except Stop as stop:
         raise Stop("%s%s" % ("While checking %s. " % current.name if current else "", stop))
-    lines = run.log_lines(tickets, snapshot.get("log") or [], today)
+    lines = run.log_lines(tickets, snapshot["log"], today)
 
     changes = []
     for ticket in tickets:
@@ -417,23 +373,52 @@ def make_plan(config, snapshot, today):
     }
 
 
+def verdict(saved, snapshot, plan):
+    """After writing to this epic: does Notion, read again, now match? None if nothing was written."""
+    mine = {page_id(snapshot["epic"]["url"])}
+    mine.update(page_id(row["url"]) for row in snapshot["tickets"])
+    if not any(write["page"] in mine for write in saved.writes):
+        return None
+    return not (plan["changes"] or plan["lines"])
+
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(prog="sync_plan.py")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("config")
+    for name in ("begin", "epics", "plan", "end"):
+        command = commands.add_parser(name)
+        command.add_argument("--data", required=True)
+        command.add_argument("--session", required=True)
+        if name == "plan":
+            command.add_argument("epic", type=int)
+            command.add_argument("--without-views", action="store_true")
+    return parser.parse_args(argv)
+
+
 def main(argv):
-    for stream in (sys.stdin, sys.stdout, sys.stderr):
+    for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # titles may be in any language
+    args = arguments(argv)
     try:
-        if argv == ["config"]:
+        if args.command == "config":
             result = load_config()
-        elif argv == ["plan"]:
-            config = load_config()
-            try:
-                snapshot = json.load(sys.stdin)
-            except ValueError as error:
-                raise Stop("The snapshot is not valid JSON: %s" % error)
-            result = make_plan(config, snapshot, date.today().isoformat())
+        elif args.command == "begin":
+            result = load_config()
+            replies.begin(args.data, args.session, result)
+        elif args.command == "end":
+            replies.end(args.data, args.session)
+            result = {"ended": True}
         else:
-            raise Stop("usage: sync_plan.py config | plan")
+            saved = replies.Replies(args.data, args.session)
+            if args.command == "epics":
+                result = replies.open_epics(saved)
+            else:
+                snapshot = replies.assemble(saved, args.epic, args.without_views)
+                result = make_plan(load_config(), snapshot, date.today().isoformat())
+                result["verified"] = verdict(saved, snapshot, result)
     except Need as need:
-        print(json.dumps({"need": need.urls}))
+        print(json.dumps({"need": need.reads}, ensure_ascii=False))
         return 3
     except Stop as stop:
         print(stop, file=sys.stderr)
