@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Decide what /sdlc:sync changes in Notion. Reads GitHub through `gh`; writes nothing.
+
+    sync_plan.py config          print the repo's validated .claude/sdlc.json
+    sync_plan.py plan < snapshot print the changes for one epic
+
+Exit codes: 0 ok, 2 stop (nothing to apply), 3 the snapshot lacks the pages in {"need": [...]}.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+CONFIG_PATH = ".claude/sdlc.json"
+MARKER = "/sdlc:sync"
+STATUSES = ("Backlog", "Refined", "Ready", "In progress", "In review", "Held", "Done", "Dropped")
+CLOSED_STATUSES = ("Done", "Dropped")
+NOT_STARTED = ("Backlog", "Refined", "Ready")
+REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+BRANCH_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.))*")
+PR_URL = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)/?")
+PR_FIELDS = "number,url,state,isDraft,baseRefName,headRefName,isCrossRepository,mergedAt"
+
+
+class Stop(Exception):
+    """Something is wrong enough that nothing should be written."""
+
+
+class Need(Exception):
+    def __init__(self, urls):
+        super().__init__(urls)
+        self.urls = urls
+
+
+# --- config ------------------------------------------------------------------
+
+def repo_root():
+    found = subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True)
+    return Path(found.stdout.strip()) if found.returncode == 0 else Path.cwd()
+
+
+def load_config():
+    path = repo_root() / CONFIG_PATH
+    if not path.is_file():
+        raise Stop("No %s in this repo (looked for %s). Copy the plugin's config.example.json "
+                   "there and fill it in." % (CONFIG_PATH, path))
+    try:
+        config = json.loads(path.read_text())
+    except ValueError as error:
+        raise Stop("%s is not valid JSON: %s" % (CONFIG_PATH, error))
+    problems = config_problems(config)
+    if problems:
+        raise Stop("%s: %s" % (CONFIG_PATH, "; ".join(problems)))
+    return config
+
+
+def config_problems(config):
+    if not isinstance(config, dict):
+        return ["must be a JSON object"]
+    problems = []
+    if config.get("version") != 1:
+        problems.append('"version" must be 1')
+    notion = config.get("notion") or {}
+    for name in ("epics", "tickets"):
+        value = str(notion.get(name, ""))
+        if not value.startswith("collection://") or "<" in value:
+            problems.append('"notion.%s" must be the database\'s collection:// URL' % name)
+    repos = config.get("repos")
+    if not isinstance(repos, list) or not repos:
+        problems.append('"repos" must list at least one repository')
+        return problems
+    for repo in repos:
+        if not isinstance(repo, dict) or not REPO_NAME.fullmatch(str(repo.get("name", ""))):
+            problems.append('every entry in "repos" needs a "name" like owner/repo')
+        elif not repo.get("defaultBranch"):
+            problems.append('repo %s needs a "defaultBranch"' % repo["name"])
+    return problems
+
+
+# --- GitHub (read only) ------------------------------------------------------
+
+def gh(*args):
+    try:
+        done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError:
+        raise Stop("The GitHub CLI (gh) is not installed.")
+    except subprocess.TimeoutExpired:
+        raise Stop("gh timed out: gh %s" % " ".join(args))
+    if done.returncode != 0:
+        raise Stop("gh failed: gh %s\n%s" % (" ".join(args), done.stderr.strip()))
+    return json.loads(done.stdout)
+
+
+def view_pr(repo, number):
+    return gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS)
+
+
+def branch_prs(repo, branch):
+    found = gh("pr", "list", "-R", repo, "--head", branch, "--state", "all",
+               "--limit", "100", "--json", PR_FIELDS)
+    # --head also matches a fork's branch of the same name, which anyone can open.
+    return [pr for pr in found if not pr["isCrossRepository"]]
+
+
+def branch_exists(repo, branch):
+    refs = gh("api", "repos/%s/git/matching-refs/heads/%s" % (repo, branch))
+    return any(ref["ref"] == "refs/heads/" + branch for ref in refs)
+
+
+def pick_pr(prs, default_branch):
+    def rank(pr):
+        if pr["state"] == "OPEN":
+            kind = 3
+        elif pr["state"] == "MERGED":
+            kind = 2 if pr["baseRefName"] == default_branch else 1
+        else:
+            kind = 0
+        return (kind, pr["number"])
+
+    return max(prs, key=rank) if prs else None
+
+
+# --- snapshot ----------------------------------------------------------------
+
+def page_id(url):
+    compact = str(url).split("?")[0].rstrip("/").replace("-", "").lower()
+    found = re.search(r"[0-9a-f]{32}$", compact)
+    if not found:
+        raise Stop("Not a Notion page URL: %r" % url)
+    return found.group(0)
+
+
+def relation(value):
+    """A relation arrives as a list, or as that list encoded in a string."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = [value]
+    return list(value)
+
+
+class Ticket:
+    def __init__(self, row):
+        for name in ("url", "Ticket ID", "Ticket", "Status"):
+            if not row.get(name):
+                raise Stop('A ticket row has no "%s": %s' % (name, json.dumps(row)))
+        number = re.search(r"\d+$", str(row["Ticket ID"]))
+        if not number:
+            raise Stop('"Ticket ID" has no number: %r' % row["Ticket ID"])
+        self.number = int(number.group(0))
+        self.name = "TKT-%d" % self.number
+        self.url = row["url"]
+        self.id = page_id(self.url)
+        self.title = str(row["Ticket"])
+        self.original_status = self.status = str(row["Status"])
+        self.type = str(row.get("Type") or "")
+        self.key = str(row.get("Key") or "").strip()
+        self.repo = str(row.get("Repo") or "").strip()
+        self.branch = str(row.get("Branch") or "").strip()
+        self.original_pr = self.pr = str(row.get("PR") or "").strip()
+        self.hold = str(row.get("Hold until") or "").strip()
+        self.depends = relation(row.get("Depends on"))
+        self.found = None  # the pull request this run looked at
+        self.why = []
+
+
+def read_snapshot(snapshot):
+    epic = snapshot.get("epic") or {}
+    if not isinstance(epic.get("number"), int):
+        raise Stop('"epic.number" must be the epic\'s number')
+    if snapshot.get("has_more") is not False:
+        raise Stop('"has_more" must be false: the plan needs every ticket of the epic, '
+                   "and a partial query result is not enough.")
+    tickets = sorted((Ticket(row) for row in snapshot.get("tickets") or []),
+                     key=lambda t: t.number)
+    outside = [Ticket(row) for row in snapshot.get("dependencies") or []]
+    known = {t.id: t for t in outside + tickets}
+
+    wanted = relation(epic.get("tickets"))
+    for ticket in tickets:
+        wanted += ticket.depends
+    missing = {page_id(url): url for url in wanted if page_id(url) not in known}
+    if missing:
+        raise Need(sorted(missing.values()))
+    return epic["number"], tickets, known
+
+
+# --- rules -------------------------------------------------------------------
+
+class Run:
+    def __init__(self, config, epic):
+        self.epic = epic
+        self.defaults = {r["name"].lower(): r["defaultBranch"] for r in config["repos"]}
+        self.warnings = []
+
+    def warn(self, ticket, message):
+        self.warnings.append("%s: %s" % (ticket.name, message))
+
+    def default_branch(self, ticket, repo):
+        branch = self.defaults.get(repo.lower())
+        if branch is None:
+            self.warn(ticket, "repo %s is not in %s; skipped" % (repo, CONFIG_PATH))
+        return branch
+
+    def linked_pr(self, ticket):
+        """The pull request the ticket's PR field names, as (repo, pr), or None."""
+        parsed = PR_URL.fullmatch(ticket.pr)
+        if not parsed:
+            self.warn(ticket, "the PR field is not a GitHub pull request link: %s" % ticket.pr)
+            return None
+        repo = parsed.group(1)
+        if self.default_branch(ticket, repo) is None:
+            return None
+        if ticket.repo and ticket.repo.lower() != repo.lower():
+            self.warn(ticket, "Repo is %s but the PR link is in %s; skipped" % (ticket.repo, repo))
+            return None
+        return repo, view_pr(repo, int(parsed.group(2)))
+
+    def follow_github(self, ticket, shared_keys):
+        if ticket.status in CLOSED_STATUSES or ticket.type == "Runbook step":
+            return
+        if ticket.type != "Task":
+            if ticket.pr or ticket.key:
+                self.warn(ticket, 'Type is not "Task" or "Runbook step"; '
+                                  "GitHub was not checked")
+            return
+
+        if ticket.pr:
+            linked = self.linked_pr(ticket)
+            if linked:
+                self.apply_pr(ticket, *linked)
+            return
+
+        if not ticket.key or ticket.key in shared_keys:
+            return
+        if not BRANCH_KEY.fullmatch(ticket.key):
+            self.warn(ticket, "Key %r cannot be used in a branch name" % ticket.key)
+            return
+        if not ticket.repo:
+            if ticket.status not in NOT_STARTED:
+                self.warn(ticket, "no Repo and no PR link, so GitHub cannot be checked")
+            return
+        default = self.default_branch(ticket, ticket.repo)
+        if default is None:
+            return
+
+        branch = "epic-%d/%s" % (self.epic, ticket.key)
+        if ticket.branch and ticket.branch != branch:
+            self.warn(ticket, "Branch %s ignored; this ticket's branch is %s"
+                              % (ticket.branch, branch))
+        pr = pick_pr(branch_prs(ticket.repo, branch), default)
+        if pr:
+            self.apply_pr(ticket, ticket.repo, pr)
+        elif branch_exists(ticket.repo, branch):
+            if ticket.status in NOT_STARTED:
+                ticket.status = "In progress"
+                ticket.why.append("branch %s exists, no pull request yet" % branch)
+            elif ticket.status != "In progress":
+                self.warn(ticket, "is %s but branch %s has no pull request"
+                                  % (ticket.status, branch))
+
+    def apply_pr(self, ticket, repo, pr):
+        ticket.found = pr
+        label = "%s#%d" % (repo, pr["number"])
+        if pr["state"] == "CLOSED":
+            self.warn(ticket, "%s was closed without merging; nothing changed" % label)
+            return
+        if pr["state"] == "MERGED":
+            default = self.defaults[repo.lower()]
+            if pr["baseRefName"] != default:
+                self.warn(ticket, "%s was merged into %s, not %s; nothing changed"
+                                  % (label, pr["baseRefName"], default))
+                return
+            status, why = "Done", "%s merged into %s" % (label, default)
+        elif not pr["isDraft"]:
+            status, why = "In review", "%s is open" % label
+            if ticket.hold:
+                self.warn(ticket, '%s is ready to merge but "Hold until" still says: %s'
+                                  % (label, ticket.hold))
+        elif ticket.hold:
+            status, why = "Held", "%s is a draft, held until %s" % (label, ticket.hold)
+        else:
+            status, why = "In progress", "%s is a draft" % label
+
+        if status != ticket.status:
+            ticket.status = status
+            ticket.why.append(why)
+        if not ticket.pr:
+            ticket.pr = pr["url"]
+            ticket.why.append("found %s" % label)
+
+    def promote(self, ticket, known):
+        if ticket.status != "Refined":
+            return
+        needed = [known[page_id(url)] for url in ticket.depends]
+        dropped = [d.name for d in needed if d.status == "Dropped"]
+        if dropped:
+            self.warn(ticket, "depends on %s, which is Dropped" % ", ".join(dropped))
+        if all(d.status == "Done" for d in needed):
+            ticket.status = "Ready"
+            ticket.why.append("every dependency is Done")
+
+    def done_line(self, ticket, today):
+        pr = ticket.found
+        if pr is None and ticket.pr:
+            linked = self.linked_pr(ticket)
+            pr = linked[1] if linked else None
+        if pr and pr["state"] == "MERGED":
+            repo = PR_URL.fullmatch(pr["url"]).group(1)
+            if pr["baseRefName"] == self.defaults.get(repo.lower()):
+                merged = datetime.fromisoformat(pr["mergedAt"].replace("Z", "+00:00"))
+                return '%s · %s merged: "%s" → %s · %s %s' % (
+                    merged.astimezone().date().isoformat(), ticket.name, ticket.title,
+                    pr["baseRefName"], MARKER, today)
+        return '%s · %s done: "%s" · %s %s' % (today, ticket.name, ticket.title, MARKER, today)
+
+    def log_lines(self, tickets, log, today):
+        """The lines the epic page is missing. The page itself is the record of what was said."""
+        ours = [line.replace("\\", "") for line in log if MARKER in line.replace("\\", "")]
+        reported = {int(n) for line in ours
+                    for n in re.findall(r"\bTKT-(\d+) (?:merged|done):", line)}
+        lines = [self.done_line(t, today) for t in tickets
+                 if t.status == "Done" and t.number not in reported]
+
+        live = [t for t in tickets if t.status != "Dropped"]
+        close = "EPIC-%d: all tickets are done" % self.epic
+        already_closed = bool(ours) and close in ours[-1]
+        if live and all(t.status == "Done" for t in live) and (lines or not already_closed):
+            lines.append("%s · %s; ready to close · %s" % (today, close, MARKER))
+        return lines
+
+
+def make_plan(config, snapshot, today):
+    epic, tickets, known = read_snapshot(snapshot)
+    run = Run(config, epic)
+
+    by_key = {}
+    for ticket in tickets:
+        if ticket.key and ticket.status != "Dropped":
+            by_key.setdefault(ticket.key, []).append(ticket.name)
+    shared_keys = {key for key, names in by_key.items() if len(names) > 1}
+    for key in sorted(shared_keys):
+        run.warnings.append("%s share the Key %s; their branch was not looked up"
+                            % (" and ".join(by_key[key]), key))
+
+    current = None
+    try:
+        for current in tickets:
+            if current.status not in STATUSES:
+                run.warn(current, "unknown Status %r; left alone" % current.status)
+                continue
+            run.follow_github(current, shared_keys)
+        for current in tickets:
+            run.promote(current, known)
+        current = None
+        lines = run.log_lines(tickets, snapshot.get("log") or [], today)
+    except Stop as stop:
+        raise Stop("%s%s" % ("While checking %s. " % current.name if current else "", stop))
+
+    changes = []
+    for ticket in tickets:
+        new, was = {}, {}
+        if ticket.status != ticket.original_status:
+            new["Status"], was["Status"] = ticket.status, ticket.original_status
+        if ticket.pr != ticket.original_pr:
+            new["PR"], was["PR"] = ticket.pr, ticket.original_pr
+        if new:
+            changes.append({"ticket": ticket.name, "url": ticket.url, "set": new,
+                            "was": was, "why": "; ".join(ticket.why)})
+
+    return {
+        "epic": "EPIC-%d" % epic,
+        "changes": changes,
+        "lines": lines,
+        "warnings": list(dict.fromkeys(run.warnings)),
+        "summary": {status: sum(t.status == status for t in tickets)
+                    for status in STATUSES if any(t.status == status for t in tickets)},
+    }
+
+
+def main(argv):
+    try:
+        if argv == ["config"]:
+            result = load_config()
+        elif argv == ["plan"]:
+            config = load_config()
+            try:
+                snapshot = json.load(sys.stdin)
+            except ValueError as error:
+                raise Stop("The snapshot is not valid JSON: %s" % error)
+            result = make_plan(config, snapshot, date.today().isoformat())
+        else:
+            raise Stop("usage: sync_plan.py config | plan")
+    except Need as need:
+        print(json.dumps({"need": need.urls}))
+        return 3
+    except Stop as stop:
+        print(stop, file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "notion": {
+    "epics": "collection://<epics-data-source-id>",
+    "tickets": "collection://<tickets-data-source-id>"
+  },
+  "repos": [
+    { "name": "<owner>/<repo>", "defaultBranch": "main" }
+  ]
+}

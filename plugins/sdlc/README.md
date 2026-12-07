@@ -1,0 +1,89 @@
+# sdlc
+
+Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
+
+This version has one skill, `/sdlc:sync`. It brings ticket statuses and the epic page up to date from GitHub.
+
+## What it reads and writes
+
+| | |
+|---|---|
+| Reads from Notion | Your epics and tickets databases, and the epic page |
+| Reads from GitHub | Pull requests and branch names, only in the repos your config lists |
+| Writes to Notion | A ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page |
+| Writes to GitHub | Nothing |
+| Never | Merges, deploys, runs a runbook step, deletes or archives, or changes an epic's properties |
+
+The rules that decide each change are code (`scripts/sync_plan.py`, with tests). Claude reads Notion, passes the rows to the script and writes what the script lists. Those two copying steps are done by the model, not enforced by code.
+
+It runs only when you type it.
+
+## You need
+
+- Your own Notion connection in Claude Code, able to query a database. Any way of connecting works; the plugin ships none.
+- The two databases described in [references/notion-model.md](references/notion-model.md).
+- The GitHub CLI (`gh`), signed in with access to every repo in your config.
+- Python 3.9 or newer.
+
+## Install, per project
+
+Run this inside the repository that should use the plugin:
+
+```bash
+claude plugin marketplace add shaiu/claude-marketplace
+claude plugin install sdlc@shaiu-plugins --scope project
+```
+
+Keep `--scope project`. The default scope is `user`, which turns the plugin on in every repository you open.
+
+Committing the project's settings is not enough for another machine: each machine must also trust the folder and run the install.
+
+## Configure
+
+Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the repository, fill it in and commit it.
+
+- `notion.epics`, `notion.tickets`: the `collection://` URL of each database. Ask Claude to fetch the database in Notion and give you that URL.
+- `repos`: every repository an epic may touch, each with its default branch.
+
+Without a valid config the skill stops.
+
+## Use
+
+```
+/sdlc:sync EPIC-3     one epic
+/sdlc:sync            every epic that is not Done or Dropped
+```
+
+## What sync decides
+
+The pull request is the one in the ticket's `PR` field. If that is empty, it is looked up by the branch `epic-<n>/<key>` in the ticket's `Repo`; pull requests from forks are ignored in that lookup.
+
+| GitHub shows | Ticket becomes |
+|---|---|
+| Merged into the default branch | Done |
+| Merged into another branch, or closed unmerged | Unchanged, reported |
+| Open draft, `Hold until` filled | Held |
+| Open draft, no hold | In progress |
+| Open and ready | In review (reported if a hold is still filled) |
+| Branch, no pull request | In progress, if it had not started |
+
+- A `Refined` ticket whose dependencies are all `Done` becomes `Ready`.
+- `Done` and `Dropped` tickets keep their status. Runbook steps are never moved by GitHub.
+- Each `Done` ticket gets one line on the epic page. When every ticket that is not `Dropped` is `Done`, a line says the epic is ready to close.
+- Running it twice changes nothing the second time.
+- If GitHub cannot be read, nothing is written.
+
+## Limits
+
+- At most 100 tickets per epic.
+- `Held` relies on draft pull requests, which GitHub does not offer on every plan for private repositories.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s plugins/sdlc/tests
+```
+
+## License
+
+MIT.
