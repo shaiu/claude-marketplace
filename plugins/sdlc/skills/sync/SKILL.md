@@ -53,7 +53,7 @@ Pass what you read to the script. Copy each row **unchanged**, as Notion returne
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sync_plan.py" plan <<'SNAPSHOT'
 {
-  "epic": {"number": 0, "url": "<epic page url>", "tickets": ["<the epic row's Tickets value>"]},
+  "epic": {"number": 0, "url": "<epic page url>", "tickets": []},
   "has_more": false,
   "tickets": [],
   "dependencies": [],
@@ -62,7 +62,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sync_plan.py" plan <<'SNAPSHOT'
 SNAPSHOT
 ```
 
-- `epic.tickets`: the epic row's `Tickets` value (an empty list if it has none).
+- `epic.tickets`: replace the `[]` with the epic row's `Tickets` value exactly as returned, whether that is a list or a string holding one. Keep `[]` if the epic has none.
 - `has_more`: the value the tickets query returned. Never write `false` over a `true`.
 - `log`: the lines from step 3.
 

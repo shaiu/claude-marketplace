@@ -137,15 +137,17 @@ def page_id(url):
 
 
 def relation(value):
-    """A relation arrives as a list, or as that list encoded in a string."""
+    """Page URLs from a relation: a list, that list encoded in a string, or either nested."""
     if not value:
         return []
     if isinstance(value, str):
+        if not value.lstrip().startswith("["):
+            return [value]
         try:
             value = json.loads(value)
         except ValueError:
-            value = [value]
-    return list(value)
+            raise Stop("Not a list of page URLs: %r" % value)
+    return [url for item in value for url in relation(item)]
 
 
 class Ticket:

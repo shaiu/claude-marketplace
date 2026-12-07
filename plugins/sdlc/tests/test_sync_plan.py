@@ -330,6 +330,14 @@ class Dependencies(Harness):
                           ticket(2, "Refined", Depends_on=[page(1)])])
         self.assertNotIn("TKT-2", self.changes(plan))
 
+    def test_the_encoded_string_wrapped_in_a_list_still_works(self):
+        tickets = [ticket(1, "In progress"), ticket(2, "Refined", Depends_on=[depends(1)])]
+        snap = self.snapshot(tickets)
+        snap["epic"]["tickets"] = [json.dumps([t["url"] for t in tickets])]
+        result = self.run_plan(snap)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["changes"], [])
+
     def test_a_dependency_outside_the_epic_must_be_supplied(self):
         tickets = [ticket(2, "Refined", Depends_on=depends(50))]
         result = self.run_plan(self.snapshot(tickets))
