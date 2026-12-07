@@ -51,7 +51,7 @@ def load_config():
         raise Stop("No %s in this repo (looked for %s). Copy the plugin's config.example.json "
                    "there and fill it in." % (CONFIG_PATH, path))
     try:
-        config = json.loads(path.read_text())
+        config = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as error:
         raise Stop("%s is not valid JSON: %s" % (CONFIG_PATH, error))
     problems = config_problems(config)
@@ -71,6 +71,10 @@ def config_problems(config):
         value = str(notion.get(name, ""))
         if not value.startswith("collection://") or "<" in value:
             problems.append('"notion.%s" must be the database\'s collection:// URL' % name)
+    for name in ("epicsView", "ticketsView"):
+        value = str(notion.get(name, ""))
+        if not value.startswith("https://") or "?v=" not in value or "<" in value:
+            problems.append('"notion.%s" must be the link to a saved view (it contains ?v=)' % name)
     repos = config.get("repos")
     if not isinstance(repos, list) or not repos:
         problems.append('"repos" must list at least one repository')
@@ -87,7 +91,7 @@ def config_problems(config):
 
 def gh(*args):
     try:
-        done = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+        done = subprocess.run(["gh", *args], capture_output=True, encoding="utf-8", timeout=60)
     except FileNotFoundError:
         raise Stop("The GitHub CLI (gh) is not installed.")
     except subprocess.TimeoutExpired:
@@ -171,6 +175,7 @@ class Ticket:
         self.original_pr = self.pr = str(row.get("PR") or "").strip()
         self.hold = str(row.get("Hold until") or "").strip()
         self.depends = relation(row.get("Depends on"))
+        self.epics = relation(row.get("Epic"))
         self.found = None  # the pull request this run looked at
         self.why = []
 
@@ -184,6 +189,10 @@ def read_snapshot(snapshot):
                    "and a partial query result is not enough.")
     tickets = sorted((Ticket(row) for row in snapshot.get("tickets") or []),
                      key=lambda t: t.number)
+    for ticket in tickets:
+        if ticket.epics and page_id(epic.get("url")) not in map(page_id, ticket.epics):
+            raise Stop("%s is not a ticket of this epic; it belongs in \"dependencies\" or "
+                       "nowhere." % ticket.name)
     outside = [Ticket(row) for row in snapshot.get("dependencies") or []]
     known = {t.id: t for t in outside + tickets}
 
@@ -283,6 +292,9 @@ class Run:
                                   % (label, pr["baseRefName"], default))
                 return
             status, why = "Done", "%s merged into %s" % (label, default)
+            if ticket.hold:
+                self.warn(ticket, '%s was merged while "Hold until" still says: %s. Check that '
+                                  "this was met" % (label, ticket.hold))
         elif not pr["isDraft"]:
             status, why = "In review", "%s is open" % label
             if ticket.hold:
@@ -330,8 +342,13 @@ class Run:
         ours = [line.replace("\\", "") for line in log if MARKER in line.replace("\\", "")]
         reported = {int(n) for line in ours
                     for n in re.findall(r"\bTKT-(\d+) (?:merged|done):", line)}
-        lines = [self.done_line(t, today) for t in tickets
-                 if t.status == "Done" and t.number not in reported]
+        lines = []
+        for ticket in tickets:
+            if ticket.status == "Done" and ticket.number not in reported:
+                try:
+                    lines.append(self.done_line(ticket, today))
+                except Stop as stop:
+                    raise Stop("While checking %s. %s" % (ticket.name, stop))
 
         live = [t for t in tickets if t.status != "Dropped"]
         close = "EPIC-%d: all tickets are done" % self.epic
@@ -363,10 +380,9 @@ def make_plan(config, snapshot, today):
             run.follow_github(current, shared_keys)
         for current in tickets:
             run.promote(current, known)
-        current = None
-        lines = run.log_lines(tickets, snapshot.get("log") or [], today)
     except Stop as stop:
         raise Stop("%s%s" % ("While checking %s. " % current.name if current else "", stop))
+    lines = run.log_lines(tickets, snapshot.get("log") or [], today)
 
     changes = []
     for ticket in tickets:
@@ -390,6 +406,8 @@ def make_plan(config, snapshot, today):
 
 
 def main(argv):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # titles may be in any language
     try:
         if argv == ["config"]:
             result = load_config()

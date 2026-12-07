@@ -19,7 +19,12 @@ TOOLS = "owner/tools"
 
 CONFIG = {
     "version": 1,
-    "notion": {"epics": "collection://epics-id", "tickets": "collection://tickets-id"},
+    "notion": {
+        "epics": "collection://epics-id",
+        "tickets": "collection://tickets-id",
+        "epicsView": "https://app.notion.com/p/epics?v=1",
+        "ticketsView": "https://app.notion.com/p/tickets?v=2",
+    },
     "repos": [
         {"name": APP, "defaultBranch": "main"},
         {"name": TOOLS, "defaultBranch": "develop"},
@@ -220,6 +225,15 @@ class PullRequestStates(Harness):
         self.assertEqual(self.changes(plan)["TKT-1"]["Status"], "In review")
         self.assert_warns(plan, "TKT-1", "step P2")
 
+    def test_merging_while_a_hold_is_still_filled_warns_once(self):
+        row = ticket(1, "Held", Hold_until="step P2")
+        world = {"prs": [pr(7, "epic-3/k1", "MERGED")]}
+        first = self.plan([row, ticket(2)], **world)
+        self.assertEqual(self.changes(first)["TKT-1"]["Status"], "Done")
+        self.assert_warns(first, "TKT-1", "step P2", "merged")
+        row.update(first["changes"][0]["set"])
+        self.assertEqual(self.plan([row, ticket(2)], log=first["lines"], **world)["warnings"], [])
+
     def test_draft_with_hold_is_held(self):
         plan = self.plan([ticket(1, "In progress", Hold_until="step P2")],
                          prs=[pr(7, "epic-3/k1", draft=True)])
@@ -409,6 +423,21 @@ class FailingSafe(Harness):
         self.assertIn("502", result.stderr)
         self.assertIn("TKT-1", result.stderr)
 
+    def test_a_failure_while_writing_a_line_names_the_ticket(self):
+        result = self.run_plan(self.snapshot([ticket(4, "Done", PR=link(7))]), fail=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("TKT-4", result.stderr)
+
+    def test_non_english_titles_survive_a_non_utf8_terminal(self):
+        self.env["PYTHONIOENCODING"] = "ascii"
+        self.world_file.write_text(json.dumps({"prs": {}}))
+        snap = json.dumps(self.snapshot([ticket(1, "Done", Ticket="\u05d1\u05d3\u05d9\u05e7\u05d4")]),
+                          ensure_ascii=False)
+        result = subprocess.run([sys.executable, str(SCRIPT), "plan"], input=snap.encode("utf-8"),
+                                capture_output=True, cwd=str(self.repo), env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\u05d1\u05d3\u05d9\u05e7\u05d4", result.stdout.decode("utf-8"))
+
     def test_a_partial_query_result_is_refused(self):
         result = self.run_plan(self.snapshot([ticket(1)], has_more=True))
         self.assertEqual(result.returncode, 2)
@@ -420,6 +449,16 @@ class FailingSafe(Harness):
         result = self.run_plan(snap)
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"need": [page(2)]})
+
+    def test_a_row_from_another_epic_is_refused(self):
+        # a view returns every epic's tickets, so the wrong row can be copied
+        mine = ticket(1, Epic=json.dumps([page(999)]))
+        theirs = ticket(2, "In review", Epic=json.dumps([page(888)]))
+        snap = self.snapshot([mine, theirs])
+        snap["epic"]["tickets"] = [mine["url"]]
+        result = self.run_plan(snap)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("TKT-2", result.stderr)
 
     def test_a_row_without_a_status_is_refused(self):
         row = ticket(1)
@@ -456,7 +495,9 @@ class Config(Harness):
     def test_placeholders_and_bad_values_are_refused(self):
         bad = [
             dict(CONFIG, version=2),
-            dict(CONFIG, notion={"epics": "collection://<id>", "tickets": "collection://x"}),
+            dict(CONFIG, notion=dict(CONFIG["notion"], epics="collection://<id>")),
+            dict(CONFIG, notion=dict(CONFIG["notion"], ticketsView="")),
+            dict(CONFIG, notion=dict(CONFIG["notion"], epicsView="https://app.notion.com/p/epics")),
             dict(CONFIG, repos=[]),
             dict(CONFIG, repos=[{"name": "no-owner", "defaultBranch": "main"}]),
             dict(CONFIG, repos=[{"name": APP}]),

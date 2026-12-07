@@ -1,6 +1,6 @@
 # The two Notion databases
 
-The plugin does not create them. Field names, status names and option values must match exactly.
+The plugin does not create them. Field names, status names and option values must match exactly. Each database also needs a view with no filter, whose link goes in the config.
 
 ## Epics
 

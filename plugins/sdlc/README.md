@@ -20,7 +20,7 @@ It runs only when you type it.
 
 ## You need
 
-- Your own Notion connection in Claude Code, able to query a database. Any way of connecting works; the plugin ships none.
+- Your own Notion connection in Claude Code, able to query a database view. Any way of connecting works; the plugin ships none.
 - The two databases described in [references/notion-model.md](references/notion-model.md).
 - The GitHub CLI (`gh`), signed in with access to every repo in your config.
 - Python 3.9 or newer.
@@ -43,6 +43,7 @@ Committing the project's settings is not enough for another machine: each machin
 Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the repository, fill it in and commit it.
 
 - `notion.epics`, `notion.tickets`: the `collection://` URL of each database. Ask Claude to fetch the database in Notion and give you that URL.
+- `notion.epicsView`, `notion.ticketsView`: the link to one view of each database (in Notion, open the view's menu and copy its link). Use a view with **no filter**. A ticket a view hides is still found through the epic's `Tickets` relation, at the cost of one extra read each; an epic a view hides is not found.
 - `repos`: every repository an epic may touch, each with its default branch.
 
 Without a valid config the skill stops.
@@ -60,7 +61,7 @@ The pull request is the one in the ticket's `PR` field. If that is empty, it is 
 
 | GitHub shows | Ticket becomes |
 |---|---|
-| Merged into the default branch | Done |
+| Merged into the default branch | Done (reported if a hold was still filled) |
 | Merged into another branch, or closed unmerged | Unchanged, reported |
 | Open draft, `Hold until` filled | Held |
 | Open draft, no hold | In progress |
@@ -75,7 +76,8 @@ The pull request is the one in the ticket's `PR` field. If that is empty, it is 
 
 ## Limits
 
-- At most 100 tickets per epic.
+- Sync reads the whole tickets view, 100 rows at a time, so a run costs more as the database grows.
+- It reads through saved views because Notion's other query modes share a small workspace-wide allowance on many plans.
 - `Held` relies on draft pull requests, which GitHub does not offer on every plan for private repositories.
 
 ## Tests

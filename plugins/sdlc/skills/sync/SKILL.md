@@ -21,30 +21,32 @@ Never merge, deploy, run a runbook step, delete or archive a page, or change an 
    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sync_plan.py" config
    ```
    If it fails, show its message and stop.
-3. Fetch the two data sources named in the config (`notion.epics`, `notion.tickets`) to read their current schemas. If a field named below is missing, stop and name it.
+3. Fetch the tickets data source (`notion.tickets`) to read its current schema. If a field named below is missing, stop and name it.
 
 If Notion cannot be read or written at any point, stop and say so. Never continue from a remembered copy.
 
+## How to read a database
+
+Always use `query-data-sources` with `mode: "view"` on a view URL from the config, with `page_size: 100` and `filter_properties` naming only what you need. While `has_more` is true, call again with `start_cursor` set to `next_cursor`.
+
+**Do not use `rows` or `sql` mode.** On many plans they draw on a small query allowance that the whole workspace and every connected app share. View mode does not.
+
 ## 2. Choose the epics
 
-Use `query-data-sources` in `rows` mode on the epics data source.
+Read `notion.epicsView`, asking for `Epic`, `Epic ID`, `Status`, `Tickets`.
 
-- **With `EPIC-n`:** filter `Epic ID` (type `auto_increment_id`) `number_equals` n. No row means stop and say the epic was not found.
-- **Without an argument:** filter `Status` is not `Done` and is not `Dropped`.
+- **With `EPIC-n`:** the row whose `Epic ID` is n. No such row means stop and say the epic was not found (the view may be filtering it out).
+- **Without an argument:** every row whose `Status` is not `Done` and not `Dropped`. Skip epics with no tickets.
 
-Ask for the properties `Epic`, `Epic ID`, `Tickets`. If the result has `has_more: true` here, stop and say there are too many epics to list; ask for one by number.
+## 3. Read the tickets
 
-Run steps 3 to 6 for one epic at a time. With no argument, skip epics that have no tickets.
+Read `notion.ticketsView` once, to the last page, asking for: `Ticket`, `Ticket ID`, `Status`, `Type`, `Key`, `Repo`, `Branch`, `PR`, `Hold until`, `Depends on`, `Epic`.
 
-## 3. Read the epic's tickets
+Then take the epics one at a time: finish the rest of this step and steps 4 to 6 for one before starting the next. An epic's tickets are the rows whose `Epic` holds that epic's page URL.
 
-Query the tickets data source in `rows` mode, `limit` 100, filtered on the `Epic` relation with `relation_contains`. The value must be the epic's **page URL**, exactly as step 2 returned it; a bare ID is rejected.
+Fetch the epic page. Collect every line of its content that contains `/sdlc:sync`, copied exactly and kept in page order. If the fetch says the content is truncated or has unknown blocks, stop: a missed line would be written twice.
 
-Ask for: `Ticket`, `Ticket ID`, `Status`, `Type`, `Key`, `Repo`, `Branch`, `PR`, `Hold until`, `Depends on`.
-
-Then fetch the epic page. Collect every line of its content that contains `/sdlc:sync`, copied exactly and kept in page order. If the fetch says the content is truncated or has unknown blocks, stop: a missed line would be written twice.
-
-**If querying is unavailable** (the tool is missing, or refuses for plan or quota reasons): ask for the epic's page URL, fetch it, then fetch every page in its `Tickets` relation. Use each page's properties as its row. `has_more` is `false` only once you fetched every one.
+**If a view cannot be queried:** ask for the epic's page URL, fetch it, then fetch every page in its `Tickets` relation. Use each page's properties as its row. `has_more` is `false` only once you fetched every one.
 
 ## 4. Get the plan
 
@@ -63,13 +65,14 @@ SNAPSHOT
 ```
 
 - `epic.tickets`: replace the `[]` with the epic row's `Tickets` value exactly as returned, whether that is a list or a string holding one. Keep `[]` if the epic has none.
-- `has_more`: the value the tickets query returned. Never write `false` over a `true`.
+- `tickets`: only this epic's rows.
+- `has_more`: the value of the last page of the tickets view. Never write `false` over a `true`.
 - `log`: the lines from step 3.
 
 Run it from inside the repository, so it finds the config.
 
-- **Exit 3**, `{"need": [urls]}`: fetch those pages. Add each to `tickets` if its `Epic` is this epic, otherwise to `dependencies`. Run again. If a page cannot be fetched, stop and report it.
-- **Exit 2:** show the message, write nothing, stop.
+- **Exit 3**, `{"need": [urls]}`: take those rows from the tickets view if you have them, otherwise fetch the pages. Add each to `tickets` if its `Epic` is this epic, otherwise to `dependencies`. Run again. If a page cannot be fetched, stop and report it.
+- **Exit 2, or any other failure:** show the message, write nothing, stop.
 - **Exit 0:** a JSON plan with `changes`, `lines`, `warnings` and `summary`.
 
 ## 5. Apply the plan
@@ -83,7 +86,7 @@ If a write fails, stop. Report what was written and what was not. The next run p
 
 ## 6. Verify and report
 
-After writing, read the tickets and the epic page again and run the script again. `changes` and `lines` must now both be empty. If they are not, report what is still listed as a failed write; do not apply a second round.
+After writing, read the tickets view and the epic page again and run the script again. `changes` and `lines` must now both be empty. If they are not, report what is still listed as a failed write; do not apply a second round.
 
 Report for each epic:
 
