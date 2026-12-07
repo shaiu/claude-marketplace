@@ -399,6 +399,50 @@ class EpicPageLog(Harness):
         self.assertEqual(len(plan["lines"]), 2)
         self.assertIn("ready to close", plan["lines"][1])
 
+    def test_a_merge_someone_else_wrote_down_is_not_recorded_again(self):
+        theirs = ('- <date start="2026-03-05" /> · merged: "Ticket 1" → main '
+                  '([PR 7](%s)). 1 of 8 tasks done.' % link(7))
+        plan = self.plan([ticket(1, "In review", PR=link(7)), ticket(2)],
+                         prs=[pr(7, "epic-3/k1", "MERGED")], log=[theirs])
+        self.assertEqual(self.changes(plan), {"TKT-1": {"Status": "Done"}})
+        self.assertEqual(plan["lines"], [])
+
+    def test_a_line_that_links_the_pr_without_saying_merged_does_not_count(self):
+        for theirs in ("- draft, held until P4 ([PR 7](%s))",
+                       "- closed unmerged once: %s",
+                       "- %s is not merged yet",
+                       "- %s isn't merged yet"):
+            with self.subTest(theirs):
+                plan = self.plan([ticket(1, "Done", PR=link(7)), ticket(2)],
+                                 prs=[pr(7, "epic-3/k1", "MERGED")], log=[theirs % link(7)])
+                self.assertEqual(len(plan["lines"]), 1)
+
+    def test_a_merged_line_for_pr_70_does_not_cover_pr_7(self):
+        plan = self.plan([ticket(1, "Done", PR=link(7)), ticket(2)],
+                         prs=[pr(7, "epic-3/k1", "MERGED")],
+                         log=["- Merged: %s" % link(70), "- Merged: %s" % link(7, TOOLS)])
+        self.assertEqual(len(plan["lines"]), 1)
+
+    def test_lines_by_others_do_not_make_the_close_line_repeat(self):
+        tickets = [ticket(1, "Done", PR=link(7))]
+        world = {"prs": [pr(7, "epic-3/k1", "MERGED")]}
+        theirs = "- Merged: %s" % link(7)
+        first = self.plan(tickets, log=[theirs], **world)
+        self.assertEqual(len(first["lines"]), 1)
+        self.assertIn("ready to close", first["lines"][0])
+        # their later note sits below our close line on the page
+        second = self.plan(tickets, log=first["lines"] + [theirs], **world)
+        self.assertEqual(second["lines"], [])
+
+    def test_a_hold_ending_in_a_full_stop_does_not_double_the_punctuation(self):
+        held = self.plan([ticket(1, "Ready", Hold_until="step P2.")],
+                         prs=[pr(7, "epic-3/k1", draft=True)])
+        self.assertIn("held until step P2; found", held["changes"][0]["why"])
+        merged = self.plan([ticket(1, "Held", Hold_until="step P2."), ticket(2)],
+                           prs=[pr(7, "epic-3/k1", "MERGED")])
+        self.assertIn("step P2. Check", merged["warnings"][0])
+        self.assertNotIn("..", merged["warnings"][0])
+
     def test_an_epic_with_no_tickets_says_nothing(self):
         plan = self.plan([])
         self.assertEqual((plan["changes"], plan["lines"]), ([], []))

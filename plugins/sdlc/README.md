@@ -71,6 +71,7 @@ The pull request is the one in the ticket's `PR` field. If that is empty, it is 
 - A `Refined` ticket whose dependencies are all `Done` becomes `Ready`.
 - `Done` and `Dropped` tickets keep their status. Runbook steps are never moved by GitHub.
 - Each `Done` ticket gets one line on the epic page. When every ticket that is not `Dropped` is `Done`, a line says the epic is ready to close.
+- A merge already written down is not written again: any line on the epic page that links the ticket's `PR` and says "merged" counts, whoever wrote it. The match is on those words, so a line such as "to be merged later" with the link counts too.
 - Running it twice changes nothing the second time.
 - If GitHub cannot be read, nothing is written.
 

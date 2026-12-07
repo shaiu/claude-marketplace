@@ -24,6 +24,7 @@ NOT_STARTED = ("Backlog", "Refined", "Ready")
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 BRANCH_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.))*")
 PR_URL = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)/?")
+SAYS_MERGED = re.compile(r"(?<!not )(?<!n't )\bmerged\b", re.IGNORECASE)
 PR_FIELDS = "number,url,state,isDraft,baseRefName,headRefName,isCrossRepository,mergedAt"
 
 
@@ -207,6 +208,14 @@ def read_snapshot(snapshot):
 
 # --- rules -------------------------------------------------------------------
 
+def written_down(ticket, page):
+    """Whether any line of the epic page, whoever wrote it, links this ticket's PR as merged."""
+    if not PR_URL.fullmatch(ticket.pr):
+        return False
+    link = re.compile(re.escape(ticket.pr.rstrip("/")) + r"(?!\d)", re.IGNORECASE)
+    return any(link.search(line) and SAYS_MERGED.search(line) for line in page)
+
+
 class Run:
     def __init__(self, config, epic):
         self.epic = epic
@@ -281,6 +290,7 @@ class Run:
 
     def apply_pr(self, ticket, repo, pr):
         ticket.found = pr
+        hold = ticket.hold.rstrip(" .;")  # it is quoted inside a longer sentence
         label = "%s#%d" % (repo, pr["number"])
         if pr["state"] == "CLOSED":
             self.warn(ticket, "%s was closed without merging; nothing changed" % label)
@@ -294,14 +304,14 @@ class Run:
             status, why = "Done", "%s merged into %s" % (label, default)
             if ticket.hold:
                 self.warn(ticket, '%s was merged while "Hold until" still says: %s. Check that '
-                                  "this was met" % (label, ticket.hold))
+                                  "this was met" % (label, hold))
         elif not pr["isDraft"]:
             status, why = "In review", "%s is open" % label
             if ticket.hold:
                 self.warn(ticket, '%s is ready to merge but "Hold until" still says: %s'
                                   % (label, ticket.hold))
         elif ticket.hold:
-            status, why = "Held", "%s is a draft, held until %s" % (label, ticket.hold)
+            status, why = "Held", "%s is a draft, held until %s" % (label, hold)
         else:
             status, why = "In progress", "%s is a draft" % label
 
@@ -339,12 +349,14 @@ class Run:
 
     def log_lines(self, tickets, log, today):
         """The lines the epic page is missing. The page itself is the record of what was said."""
-        ours = [line.replace("\\", "") for line in log if MARKER in line.replace("\\", "")]
+        page = [line.replace("\\", "") for line in log]
+        ours = [line for line in page if MARKER in line]
         reported = {int(n) for line in ours
                     for n in re.findall(r"\bTKT-(\d+) (?:merged|done):", line)}
         lines = []
         for ticket in tickets:
-            if ticket.status == "Done" and ticket.number not in reported:
+            if (ticket.status == "Done" and ticket.number not in reported
+                    and not written_down(ticket, page)):
                 try:
                     lines.append(self.done_line(ticket, today))
                 except Stop as stop:

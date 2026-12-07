@@ -44,7 +44,7 @@ Read `notion.ticketsView` once, to the last page, asking for: `Ticket`, `Ticket 
 
 Then take the epics one at a time: finish the rest of this step and steps 4 to 6 for one before starting the next. An epic's tickets are the rows whose `Epic` holds that epic's page URL.
 
-Fetch the epic page. Collect every line of its content that contains `/sdlc:sync`, copied exactly and kept in page order. If the fetch says the content is truncated or has unknown blocks, stop: a missed line would be written twice.
+Fetch the epic page. Collect every line of its content that contains `/sdlc:sync` or a pull request link (`/pull/`), copied exactly and kept in page order. Other people and tools write the second kind; the script decides whether one already records a merge. If the fetch says the content is truncated or has unknown blocks, stop: a missed line would be written twice.
 
 **If a view cannot be queried:** ask for the epic's page URL, fetch it, then fetch every page in its `Tickets` relation. Use each page's properties as its row. `has_more` is `false` only once you fetched every one.
 
