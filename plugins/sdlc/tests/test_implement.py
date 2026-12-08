@@ -178,7 +178,8 @@ class ImplementHarness(Harness):
 class Start(ImplementHarness):
     def test_reads_views_then_the_ticket_page(self):
         begun = self.ok(self.implement("begin", "TKT-12", "--phase", "start"))
-        self.assertEqual(len(begun["read"]), 2)
+        self.assertEqual(len(begun["read"]), 3)
+        self.assertIn("Then fetch the page of TKT-12", begun["read"][2])
         self.assertEqual(len(self.needs(self.implement("start"))), 2)
         self.views()
         need = self.needs(self.implement("start"))
@@ -526,6 +527,29 @@ class Amend(ImplementHarness):
         self.assertIn("covers three retries", body)  # the acceptance as first read
         self.assertIn("covers two retries", body)
         self.assertNotIn("changed in Notion after it was read", body)
+
+    def test_a_file_name_in_an_amendment_stays_text(self):
+        # Notion turned a bare spec.md into [spec.md](http://spec.md); the line now marks it as
+        # code, and the brief copied into the pull request is read back without such links.
+        worktree = self.committed(self.started())
+        self.ok(self.implement("begin", "TKT-12", "--phase", "amend"))
+        self.fetch(self.row(Status="In progress"))
+        amend = self.ok(self.implement("amend", stdin=(
+            "What: words split on hyphens, and epics/EPIC-3/spec.md is updated to match.\n"
+            "Why: the user decided so.\n")))
+        self.assertIn("`epics/EPIC-3/spec.md`", amend["line"])
+        self.write()
+        as_notion_kept_it = amend["line"].replace(
+            "`epics/EPIC-3/spec.md`", "epics/EPIC-3/[spec.md](http://spec.md)")
+        new_brief = BRIEF + "\n## Changes\n" + as_notion_kept_it
+        self.fetch(self.row(Status="In progress"), brief=new_brief)
+        self.assertTrue(self.ok(self.implement("check"))["verified"])
+
+        self.ok(self.verify(worktree))
+        self.ok(self.finishing(brief=new_brief))
+        body = Path(str(self.calls_file) + ".body").read_text()
+        self.assertNotIn("http://spec.md", body)
+        self.assertEqual(body.count("the user decided so."), 1)  # once, under the brief's Changes
 
     def test_check_refuses_an_amendment_that_did_not_land(self):
         self.started()

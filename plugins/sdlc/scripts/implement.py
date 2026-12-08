@@ -30,7 +30,7 @@ from pathlib import Path
 import replies
 from replies import NEEDED, Need, Stop, page_id, relation
 from sync_plan import BRANCH_KEY, load_config
-from ticket import GITHUB_REMOTE, flat, no_secrets
+from ticket import GITHUB_REMOTE, as_code, flat, no_secrets, unlink
 
 PLUGIN = Path(__file__).resolve().parent.parent
 TICKET_ID = re.compile(r"^\s*(?:TKT-)?(\d+)\s*$", re.IGNORECASE)
@@ -211,7 +211,8 @@ def begin(args):
         read = ['Query the tickets view (mode "view", page_size 100, filter_properties: %s): %s'
                 % (", ".join(NEEDED["tickets"]), config["notion"]["ticketsView"]),
                 'Query the epics view (mode "view", page_size 100, filter_properties: %s): %s'
-                % (", ".join(NEEDED["epics"]), config["notion"]["epicsView"])]
+                % (", ".join(NEEDED["epics"]), config["notion"]["epicsView"]),
+                "Then fetch the page of TKT-%d: its URL is in the tickets view's result." % number]
     else:
         read = ["Fetch the ticket page: %s" % state["url"]]
     return {"ticket": "TKT-%d" % number, "phase": args.phase, "read": read}
@@ -251,7 +252,7 @@ def start(args):
         raise Stop("TKT-%d is not in the tickets view." % number)
     url = row["url"].split("?")[0]
     properties, content = fetched_ticket(saved, url)
-    brief = "\n".join(content)
+    brief = unlink("\n".join(content))
     name = "TKT-%d" % number
     state = load_state(args.data, number)
     status = str(properties.get("Status") or "")
@@ -406,8 +407,9 @@ def amend(args):
         raise Stop("TKT-%d already has a pull request; change it there, not the ticket." % number)
     _, content = fetched_ticket(saved, state["url"])
     what, why = what_and_why(sys.stdin.read(), "ticket")
+    # file names in backticks: Notion turns a bare spec.md into a link to http://spec.md
     line = "- %s: %s Reason: %s (/sdlc:implement, agreed by the user)" % (
-        date.today().isoformat(), what, why)
+        date.today().isoformat(), as_code(what), as_code(why))
     has_heading = any((HEADING.match(l) or [None, ""])[1].strip("*: ").lower() == "changes"
                       for l in content)
     saved.save("expect", {"line": line, "what": what, "why": why})
@@ -471,9 +473,7 @@ def pr_body(state, summary, changed):
     if changed:
         lines += ["## Note", "The brief changed in Notion after it was read. The copy above is "
                   "the one this work follows; see the ticket for the current text.", ""]
-    if state["amendments"]:
-        lines += ["## Changes to the ticket during this work"]
-        lines += [a["line"] for a in state["amendments"]] + [""]
+    # amendments need no section of their own: the brief above holds the ticket's ## Changes
     first = section(state["first_brief"].splitlines(), "Accepted when")
     latest = section(state["brief"].splitlines(), "Accepted when")
     if flat(first or "") != flat(latest or ""):
@@ -596,7 +596,7 @@ def check(args):
         if flat(expect["line"]) not in flat("\n".join(content)):
             problems.append("the Changes line is not on the ticket")
         else:
-            state["brief"] = "\n".join(content)
+            state["brief"] = unlink("\n".join(content))
             state["read_at"] = now()
             state["amendments"].append({"line": expect["line"], "what": expect["what"],
                                         "why": expect["why"]})

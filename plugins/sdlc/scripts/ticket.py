@@ -132,6 +132,14 @@ def epic_link(saved, details):
     return row["url"].split("?")[0], []
 
 
+def unlink(text):
+    """Notion's autolinks (a file name it took for a web address) back to the words they were."""
+    def back(found):
+        words, target = found.group(1), re.sub(r"^https?://", "", found.group(2)).rstrip("/")
+        return words if target == words else found.group(0)
+    return re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", back, str(text))
+
+
 def as_code(text):
     """Paths and file names in backticks, so Notion keeps them as text. Code and URLs stay as they are."""
     parts = text.split("`")

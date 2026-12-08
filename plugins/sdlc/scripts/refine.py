@@ -31,7 +31,7 @@ from approval import PROPOSAL_LASTS, folder as refine_folder, save as save_file
 from implement import HEADING, main_checkout, origin_repo, read_first, run, single
 from replies import NEEDED, Need, Stop, page_id, relation
 from sync_plan import BRANCH_KEY, load_config
-from ticket import as_code, flat, no_secrets
+from ticket import as_code, flat, no_secrets, unlink
 
 EPIC_HEADINGS = ["Problem", "Wanted outcome", "Constraints", "What already exists", "Open questions"]
 BRIEF_HEADINGS = ["Goal", "Epic done when", "Accepted when", "Out of scope", "Start from",
@@ -66,14 +66,6 @@ def label(kind, number):
 def heading(line):
     found = HEADING.match(line)
     return found.group(1).strip("*: ") if found else None
-
-
-def unlink(text):
-    """Notion's autolinks (a file name it took for a web address) back to the words they were."""
-    def back(found):
-        words, target = found.group(1), re.sub(r"^https?://", "", found.group(2)).rstrip("/")
-        return words if target == words else found.group(0)
-    return re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", back, str(text))
 
 
 def words(line):
