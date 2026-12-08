@@ -29,6 +29,7 @@ from pathlib import Path
 import replies
 from approval import PROPOSAL_LASTS, folder as refine_folder, save as save_file
 from implement import HEADING, main_checkout, origin_repo, read_first, run, single
+from implement import plain as as_written
 from replies import NEEDED, Need, Stop, page_id, relation
 from sync_plan import BRANCH_KEY, load_config
 from ticket import as_code, flat, no_secrets, unlink
@@ -73,9 +74,10 @@ def words(line):
     return flat(re.sub(r"<br\s*/?>", " ", str(line)))
 
 
-def plain(text):
-    """Text as one line without markdown code marks, for a property."""
-    return " ".join(str(text).replace("`", "").split())
+def one_line(text):
+    """Text as one line for a property. Code and file names stay in backticks: Notion reads the
+    value as markdown, so a bare README.md would be stored as a link to http://README.md."""
+    return " ".join(as_code(str(text)).split())
 
 
 def state_path(data, kind, number):
@@ -699,7 +701,7 @@ def draft_ticket(args, saved, number, asked):
     if not str(properties.get("Repo") or ""):
         wanted_props["Repo"] = repo
     if "Acceptance" in properties:
-        wanted_props["Acceptance"] = plain(sections["Accepted when"]["text"])
+        wanted_props["Acceptance"] = one_line(sections["Accepted when"]["text"])
     writes = [update(**dict(block, url=state["url"])),
               update(state["url"], command="update_properties", properties=wanted_props)]
     saved.save("expect", {"block": expected(sections, BRIEF_HEADINGS),
@@ -774,7 +776,7 @@ def check(args):
         for name, value in expect["properties"].items():
             got = single(properties.get(name)) if name in ("Status", "Owner", "Repo") \
                 else str(properties.get(name) or "")
-            if plain(got) != plain(value):
+            if as_written(got) != as_written(value):
                 problems.append('%s is "%s", not "%s"' % (name, got, value))
     return dict({"verified": not problems, "problems": problems}, **result)
 

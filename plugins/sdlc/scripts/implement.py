@@ -90,7 +90,7 @@ def plain(value):
     (GREETING\\_LANG), and turns words like greet.py into links."""
     text = re.sub(r"\[([^\]]*)\]\([^)\s]*\)", r"\1", str(value or ""))
     text = re.sub(r"<code>(.*?)</code>", r"`\1`", text)
-    text = re.sub(r"\\([\\`*_~\[\]()#+\-.!|<>{}])", r"\1", text)
+    text = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", text)  # any ASCII punctuation, as CommonMark
     return " ".join(html.unescape(text).split())
 
 

@@ -252,6 +252,11 @@ class Start(ImplementHarness):
         self.assertEqual(start["hold"], "TKT-27 done: Set GREETING_LANG")
         self.assertEqual(start["title"], "Retry _backoff")
 
+    def test_hold_as_notion_escapes_any_punctuation(self):
+        # live, TKT-34: Notion escaped ^ and $, which plain() left in
+        row = self.row(**{"Hold until": "TKT-27 done: Match \\^v\\$ in <code>a.py</code>"})
+        self.assertEqual(self.started(row)["hold"], "TKT-27 done: Match ^v$ in `a.py`")
+
     def test_refuses_a_ticket_that_is_not_ready(self):
         self.refused("is Refined, not Ready", self.row(Status="Refined"))
 
