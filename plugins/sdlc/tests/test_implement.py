@@ -217,6 +217,26 @@ class Start(ImplementHarness):
             {"path": "epics/EPIC-3/spec.md", "exists": True},
             {"path": "epics/EPIC-3/plan.md", "exists": True}])
 
+    def test_read_first_ends_where_the_brief_ends(self):
+        # live, TKT-35: refine's footer and the text the ticket was filed with come after
+        # Read first; their inline code was taken for paths not on main
+        refined = (BRIEF + "\n\nInferred: the plan in <code>epics/EPIC-3/notes.md</code>\n\n"
+                   "Refined by /sdlc:refine on 2026-12-08.\n\n"
+                   "Filed for <code>/sdlc:refine</code> setting <code>Acceptance</code>.")
+        planned = (BRIEF + "\n\nPlanned by /sdlc:plan on 2026-12-08, approved by the user.\n\n"
+                   "Old note about <code>later.md</code>.")
+        for brief in (refined, planned):
+            with self.subTest(brief=brief[-40:]):
+                start = self.started(brief=brief)
+                self.assertEqual(start["read_first"], [
+                    {"path": "epics/EPIC-3/spec.md", "exists": True},
+                    {"path": "epics/EPIC-3/plan.md", "exists": True}])
+                self.ok(self.implement("end"))
+                for f in (self.data / "implement").glob("TKT-*.json"):
+                    f.unlink()
+                git("worktree", "remove", "--force", start["worktree"], cwd=self.repo)
+                git("branch", "-D", BRANCH, cwd=self.repo)
+
     def test_refuses_while_the_plan_is_not_merged(self):
         brief = BRIEF.replace("epics/EPIC-3/plan.md", "epics/EPIC-3/later.md")
         self.refused("Read first is not merged yet: epics/EPIC-3/later.md on main", brief=brief)
