@@ -190,7 +190,7 @@ def _reply(payload):
 # --- reading them back -------------------------------------------------------
 
 SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py", "implement": "implement.py",
-           "refine": "refine.py"}
+           "refine": "refine.py", "plan": "plan.py"}
 
 
 class Replies:

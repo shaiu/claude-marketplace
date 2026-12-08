@@ -17,6 +17,7 @@ A ticket's state between phases is kept in <data>/implement/TKT-n.json.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from ticket import GITHUB_REMOTE, flat, no_secrets
 PLUGIN = Path(__file__).resolve().parent.parent
 TICKET_ID = re.compile(r"^\s*(?:TKT-)?(\d+)\s*$", re.IGNORECASE)
 HEADING = re.compile(r"^\s*#{1,6}\s+(?:\d+\.\s*)?(.*?)\s*$")
+IN_REPO = re.compile(r"\s+in\s+`([^`/\s]+/[^`/\s]+)`\s*$")
 PR_LINK = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
 CHECK_TIMEOUT = 30 * 60
 TAIL_LINES = 30
@@ -83,6 +85,15 @@ def ticket_number(text):
     return int(found.group(1))
 
 
+def plain(value):
+    """A text property as it was written: Notion escapes markdown characters in what it returns
+    (GREETING\\_LANG), and turns words like greet.py into links."""
+    text = re.sub(r"\[([^\]]*)\]\([^)\s]*\)", r"\1", str(value or ""))
+    text = re.sub(r"<code>(.*?)</code>", r"`\1`", text)
+    text = re.sub(r"\\([\\`*_~\[\]()#+\-.!|<>{}])", r"\1", text)
+    return " ".join(html.unescape(text).split())
+
+
 def single(value):
     """A select or person value however Notion wraps it: a string, a list, or a list in a string."""
     values = relation(value) if value else []
@@ -105,15 +116,47 @@ def section(lines, name):
     return "\n".join(found).strip() if found is not None else None
 
 
-def read_first(brief, worktree):
+def read_first_paths(brief):
+    """The brief's Read first paths as (path, repo); repo is None for this ticket's own repo.
+    A path in another repository is written `path` in `owner/repo`."""
     # Notion's fetch shows inline code as <code>...</code>; a brief written by hand uses backticks
     text = re.sub(r"</?code>", "`", section(brief.splitlines(), "Read first") or "")
     paths = []
     for line in text.splitlines():
+        elsewhere = IN_REPO.search(line)
+        repo = elsewhere.group(1) if elsewhere else None
+        line = line[:elsewhere.start()] if elsewhere else line
         quoted = re.findall(r"`([^`\s]+)`", line)
         bare = re.sub(r"<[^>]+>", "", line).strip("-*• \t")
-        paths += quoted or ([bare] if bare and " " not in bare else [])
-    return [{"path": path, "exists": (Path(worktree) / path).exists()} for path in paths]
+        paths += [(path, repo) for path in quoted or ([bare] if bare and " " not in bare else [])]
+    return paths
+
+
+def read_first(brief, worktree):
+    return [{"path": path, "exists": (Path(worktree) / path).exists()} if repo is None else
+            {"path": path, "repo": repo, "exists": True}  # checked on GitHub at the start
+            for path, repo in read_first_paths(brief)]
+
+
+def unmerged_reading(brief, root, repo, default, config):
+    """Read first paths missing from the default branch of the repository that holds them."""
+    listed = {r["name"].lower(): r for r in config["repos"]}
+    missing = []
+    for path, elsewhere in read_first_paths(brief):
+        if elsewhere is None or elsewhere.lower() == repo.lower():
+            there = run(["git", "-C", str(root), "cat-file", "-e",
+                         "refs/remotes/origin/%s:%s" % (default, path)]).returncode == 0
+            missing += [] if there else ["%s on %s" % (path, default)]
+            continue
+        entry = listed.get(elsewhere.lower())
+        if entry is None:
+            raise Stop("The brief's Read first names %s, which is not in .claude/sdlc.json."
+                       % elsewhere)
+        done = run(["gh", "api", "repos/%s/contents/%s?ref=%s"
+                    % (entry["name"], path, entry["defaultBranch"]), "--silent"], timeout=120)
+        if done.returncode != 0:
+            missing.append("%s on %s of %s" % (path, entry["defaultBranch"], entry["name"]))
+    return missing
 
 
 # --- the ticket's state, kept between phases ---------------------------------
@@ -283,7 +326,7 @@ def start(args):
     branch = "epic-%d/%s" % (epic, key)
     folder = config.get("worktrees", ".worktrees")
     worktree = root / folder / ("epic-%d-%s" % (epic, key))
-    hold = str(properties.get("Hold until") or "").strip() or None
+    hold = plain(properties.get("Hold until")) or None
 
     if state:
         if state["repo"].lower() != repo.lower() or state["branch"] != branch:
@@ -311,9 +354,14 @@ def start(args):
                        "ask the user." % (branch, name))
         tracking = "refs/remotes/origin/" + default
         git(root, "fetch", "-q", "origin", "+refs/heads/%s:%s" % (default, tracking))
+        missing = unmerged_reading(brief, root, repo, default, config)
+        if missing:
+            raise Stop("%s's Read first is not merged yet: %s. If it is the spec or plan of "
+                       "EPIC-%d, its pull request must be merged before this ticket starts."
+                       % (name, "; ".join(missing), epic))
         git(root, "worktree", "add", "-q", "--no-track", "-b", branch, str(worktree), tracking)
         state = {
-            "number": number, "url": url, "title": str(properties.get("Ticket") or ""),
+            "number": number, "url": url, "title": plain(properties.get("Ticket")),
             "epic": epic, "key": key, "repo": repo, "default": default, "branch": branch,
             "worktree": str(worktree), "base": git(worktree, "rev-parse", "HEAD"),
             "brief": brief, "first_brief": brief, "read_at": now(), "amendments": [],
@@ -439,7 +487,7 @@ def finish(args):
     state = load_state(args.data, number)
     properties, content = fetched_ticket(saved, state["url"])
     status = str(properties.get("Status") or "")
-    hold = str(properties.get("Hold until") or "").strip() or None
+    hold = plain(properties.get("Hold until")) or None
     notes = []
 
     if state.get("pr"):

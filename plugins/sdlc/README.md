@@ -2,12 +2,13 @@
 
 Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
 
-This version has four skills:
+This version has five skills:
 
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
 - `/sdlc:implement` works one Ready ticket to an open pull request, in its own worktree.
 - `/sdlc:refine` refines an epic page, or completes a Backlog ticket's brief and moves it to Refined.
+- `/sdlc:plan` plans one refined epic: the spec and plan as one pull request, then the tickets in Notion.
 
 ## What it reads and writes
 
@@ -57,6 +58,7 @@ Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the re
 - `notion.epicsView`, `notion.ticketsView`: the link to one view of each database (in Notion, open the view's menu and copy its link). Use a view with **no filter**. A ticket a view hides is still found through the epic's `Tickets` relation, at the cost of one extra read each; an epic a view hides is not found.
 - `repos`: every repository an epic may touch, each with its default branch.
 - `worktrees` (optional): the folder `/sdlc:implement` makes worktrees in, inside the repository. Default `.worktrees`. It must be ignored by git.
+- `runbookOwner` (optional): the `Owner` value `/sdlc:plan` gives runbook steps, the steps only a person runs. Needed only when a plan has one.
 
 Without a valid config the skill stops.
 
@@ -73,6 +75,8 @@ Without a valid config the skill stops.
 
 /sdlc:refine EPIC-3                                refine the epic page
 /sdlc:refine TKT-12                                complete a Backlog ticket's brief
+
+/sdlc:plan EPIC-3                                  run it where the spec and plan belong
 ```
 
 ## What sync decides
@@ -123,6 +127,18 @@ It reads first: the epic or ticket in Notion, then the repository's `CLAUDE.md`,
 - **`Done when`** and **a split into a new epic** change only after you type `yes <code>`, using the code that refine shows you. A hook records that reply (only whether it names the code, not its text), so Claude cannot approve the change for you. The change is logged as a dated line under `## Changes` on the epic. A `Done when` that changes any other way fails the check.
 - **A ticket** must be a Backlog `Task` under one open epic, and in this repository. It gets the brief: `Goal`, `Epic done when` (copied from the epic by the script), `Accepted when`, `Out of scope`, `Start from`, `Merging`, `Read first`. The brief goes above the text the ticket was filed with. The ticket's `Status` becomes `Refined`, `Owner` becomes `Agent`, and it gets a `Key` unique in its epic. It also gets `Repo` if that is empty, and `Acceptance` if the database has that field.
 - Paths named under `What already exists`, `Start from` and `Read first` must exist in the repository.
+
+## What plan does
+
+It plans only a refined epic: one whose page has the headings `Problem`, `Wanted outcome`, `Constraints`, `What already exists` and `Open questions`, in that order, with nothing under `Open questions` but `None`, and a `Done when`. Otherwise it names what is missing and suggests `/sdlc:refine`.
+
+1. **Read and challenge.** Claude reads the epic, `CLAUDE.md`, the decision records and the code, and changes none of it. If two constraints cannot both hold, it asks you; a change you agree to is written to the epic with a dated line, and `Done when` is checked to be unchanged.
+2. **Write.** The spec and plan go in `epics/EPIC-n/` in a worktree on `epic-<n>/plan`. The script checks their headings, that the plan's coverage table names every agent task, that it says why each can merge alone, and that every runbook step and hold is described.
+3. **Propose.** Three to eight agent tasks, plus runbook steps, as a table with a digest. Nothing is written until you approve that digest; a later change to the files or tickets needs a new yes.
+4. **Pull request.** Commits only the two files, pushes and opens one pull request ending `Epic: EPIC-n` and `Task: plan`.
+5. **Tickets.** Creates the missing ones in one call: `Ready` without dependencies, `Refined` with them, briefs in the format implement reads. Then sets `Depends on` and `Hold until` (`TKT-n done: <step>`), reads everything back, and adds a dated line to the epic. A ticket is known by its epic and `Key`, so a run after a failure creates only what is missing, and a key created twice is named so you can drop the copy.
+
+Tickets cannot start until the plan's pull request is merged: implement refuses while a `Read first` file is missing from the default branch.
 
 ## Limits
 
