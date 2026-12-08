@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "notion": {
+    "epics": "collection://<epics-data-source-id>",
+    "tickets": "collection://<tickets-data-source-id>",
+    "epicsView": "https://app.notion.com/p/<epics-database-id>?v=<view-id>",
+    "ticketsView": "https://app.notion.com/p/<tickets-database-id>?v=<view-id>"
+  },
+  "worktrees": ".worktrees",
+  "runbookOwner": "<the Owner value of the person who runs runbook steps>",
+  "repos": [
+    { "name": "<owner>/<repo>", "defaultBranch": "main" }
+  ]
+}

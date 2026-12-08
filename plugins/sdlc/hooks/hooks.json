@@ -1,0 +1,20 @@
+{
+  "description": "While /sdlc:sync, /sdlc:ticket, /sdlc:implement, /sdlc:refine or /sdlc:plan runs, saves Notion's replies about your two databases so the scripts can read them themselves. While /sdlc:refine waits for your yes to a change, records whether your reply names its code.",
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "^mcp__.*(query-data-sources|fetch|update-page|create-pages)$",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/replies.py\"", "timeout": 20 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/approval.py\"", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}

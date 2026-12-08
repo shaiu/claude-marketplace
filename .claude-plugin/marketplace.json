@@ -8,6 +8,11 @@
       "name": "ultimate-brain",
       "description": "Work with Thomas Frank's Ultimate Brain Notion template using PARA conventions via the Notion MCP. Encodes the database schema and operational patterns so Claude knows how to capture, file, query, and review tasks/notes/projects/areas without re-deriving the structure each session.",
       "source": "./plugins/ultimate-brain"
+    },
+    {
+      "name": "sdlc",
+      "description": "Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.",
+      "source": "./plugins/sdlc"
     }
   ]
 }
