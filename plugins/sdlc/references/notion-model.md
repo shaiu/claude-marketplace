@@ -27,7 +27,7 @@ The plugin does not create them. Field names, status names and option values mus
 | Hold until | text | What must happen before this merges |
 | Depends on | relation to Tickets | Two-way, shown as `Blocks` on the other side |
 
-A fuller workflow also uses `Owner`, `Order` and `Acceptance`. `/sdlc:sync` does not read them.
+A fuller workflow also uses `Owner`, `Order` and `Acceptance`. `/sdlc:sync` does not read them, and `/sdlc:ticket` leaves them empty.
 
 ## Statuses
 

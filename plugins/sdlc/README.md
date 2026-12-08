@@ -2,7 +2,10 @@
 
 Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
 
-This version has one skill, `/sdlc:sync`. It brings ticket statuses and the epic page up to date from GitHub.
+This version has two skills:
+
+- `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
+- `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
 
 ## What it reads and writes
 
@@ -10,14 +13,14 @@ This version has one skill, `/sdlc:sync`. It brings ticket statuses and the epic
 |---|---|
 | Reads from Notion | Your epics and tickets databases, and the epic page |
 | Reads from GitHub | Pull requests and branch names, only in the repos your config lists |
-| Writes to Notion | A ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page |
+| Writes to Notion | Sync: a ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page. Ticket: one new page in your tickets database |
 | Writes to GitHub | Nothing |
-| Keeps on your machine | While a sync runs, Notion's replies about your two databases, in the plugin's data folder. Deleted when the run ends |
+| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder. Deleted when the run ends |
 | Never | Merges, deploys, runs a runbook step, deletes or archives, or changes an epic's properties |
 
-The rules that decide each change are code (`scripts/sync_plan.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
+The rules that decide each change are code (`scripts/sync_plan.py` and `scripts/ticket.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
 
-The hook runs after Notion queries, page fetches and page updates (and any other tool whose name ends the same way). Unless a sync is open in that session it does nothing. It saves only replies about the two databases in your config.
+The hook runs after Notion queries, page fetches, page updates and page creation (and any other tool whose name ends the same way). Unless a sync or ticket run is open in that session it does nothing. It saves only replies about the two databases in your config.
 
 It runs only when you type it.
 
@@ -57,6 +60,9 @@ Without a valid config the skill stops.
 ```
 /sdlc:sync EPIC-3     one epic
 /sdlc:sync            every epic that is not Done or Dropped
+
+/sdlc:ticket Retry loop never backs off            unlinked, for the weekly review
+/sdlc:ticket Retry loop never backs off EPIC-3     linked to EPIC-3
 ```
 
 ## What sync decides
@@ -78,6 +84,15 @@ The pull request is the one in the ticket's `PR` field. If that is empty, it is 
 - A merge already written down is not written again: any line on the epic page that links the ticket's `PR` and says "merged" counts, whoever wrote it. The match is on those words, so a line such as "to be merged later" with the link counts too.
 - Running it twice changes nothing the second time.
 - If GitHub cannot be read, nothing is written.
+
+## What ticket files
+
+One page in the tickets database: the line as `Ticket`, `Status` Backlog, `Type` Task, `Repo` if the session's repository is in the config, and a body with two or three sentences of context, the repo, branch and commit it was noticed on, and the date it was filed.
+
+- It links an epic only if you name one (`EPIC-n` at the start or end of the line) or the session is on a branch named `epic-<n>/…`. An epic that is `Done` or `Dropped` is refused when named and skipped when taken from the branch.
+- It leaves `Key`, `Branch`, `PR`, `Owner`, `Hold until`, `Acceptance` and `Depends on` empty. Without a `Key`, sync never looks for a branch or pull request for the ticket, so a branch someone else is working on cannot move it.
+- Text that looks like a token, key or password is refused before anything is sent.
+- After creating the page it reads it back and reports anything that did not land. It never creates a second page in the same run.
 
 ## Limits
 

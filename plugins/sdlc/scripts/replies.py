@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Keep what Notion returned during a sync run, so no ticket data passes through the model.
+"""Keep what Notion returned during a run, so no ticket data passes through the model.
 
 Run as a PostToolUse hook, it saves the replies about the configured databases, and only while a
-run is open for the session. sync_plan.py reads them back with `assemble`.
+run of /sdlc:sync or /sdlc:ticket is open for the session. Their scripts read them back.
 """
 
 from __future__ import annotations
@@ -70,6 +70,11 @@ def source_id(url):
     return str(url).replace("-", "").lower()
 
 
+def bare(source):
+    """A data source's id however it is written: with or without collection:// and dashes."""
+    return source_id(str(source or "").replace("collection://", ""))
+
+
 # --- the run's folder --------------------------------------------------------
 
 def run_folder(data, session):
@@ -78,7 +83,7 @@ def run_folder(data, session):
     return Path(data) / "runs" / session
 
 
-def begin(data, session, config):
+def begin(data, session, config, command="sync", details=None):
     runs = run_folder(data, session).parent
     now = time.time_ns()
     for old in runs.glob("*"):
@@ -86,7 +91,8 @@ def begin(data, session, config):
             shutil.rmtree(old, ignore_errors=True)
     folder = runs / session
     folder.mkdir(parents=True, mode=0o700)
-    _save(folder / "run.json", {"started": now, "config": config})
+    _save(folder / "run.json", {"started": now, "config": config, "command": command,
+                                "details": details or {}})
 
 
 def end(data, session):
@@ -124,6 +130,17 @@ def _record(payload, notion):
     tool_input = payload.get("tool_input") or {}
     if re.search(r"update[-_]page$", tool):
         return {"kind": "write", "page": page_id(tool_input.get("page_id"))}
+
+    if re.search(r"create[-_]pages$", tool):
+        parent = tool_input.get("parent") or {}
+        if not isinstance(parent, dict) or bare(parent.get("data_source_id")) != bare(notion["tickets"]):
+            return None
+        reply = _reply(payload) or {}
+        created = [str(p.get("url") or p.get("id")).split("?")[0]
+                   for p in reply.get("pages") or [] if isinstance(p, dict)]
+        # a create that returned no page (failed, or left to run in the background) still counts:
+        # filing again could make a second ticket
+        return {"kind": "create", "pages": created, "reply": reply}
 
     if re.search(r"query[-_]data[-_]sources$", tool):
         asked = tool_input.get("data", tool_input)
@@ -170,21 +187,31 @@ def _reply(payload):
 
 # --- reading them back -------------------------------------------------------
 
-class Replies:
-    """The reads of the open run. `fresh` ones were made after the last write."""
+SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py"}
 
-    def __init__(self, data, session):
+
+class Replies:
+    """The reads of the open run. Some reads count only if made after the last write."""
+
+    def __init__(self, data, session, command="sync"):
         folder = run_folder(data, session)
+        begin = "Run `%s begin` first, then read Notion." % SCRIPTS[command]
         if not (folder / "run.json").is_file():
-            raise Stop("No sync run is open. Run `sync_plan.py begin` first, then read Notion.")
+            raise Stop("No %s run is open. %s" % (command, begin))
+        run = json.loads((folder / "run.json").read_text(encoding="utf-8"))
+        if run.get("command", "sync") != command:
+            raise Stop("The run open in this session is a %s run, not a %s run. %s"
+                       % (run.get("command", "sync"), command, begin))
         if _started(folder) < time.time_ns() - RUN_LASTS:
-            raise Stop("This sync run is too old to save any more reads. Run `sync_plan.py begin` "
-                       "again, then read Notion.")
-        self.config = json.loads((folder / "run.json").read_text(encoding="utf-8"))["config"]
+            raise Stop("This %s run is too old to save any more reads. %s" % (command, begin))
+        self.folder = folder
+        self.config = run["config"]
+        self.details = run.get("details") or {}
         self.records = sorted(
             (json.loads(path.read_text(encoding="utf-8")) for path in folder.glob("[0-9]*.json")),
             key=lambda record: record["at"])
-        self.writes = [r for r in self.records if r["kind"] == "write"]
+        self.creates = [r for r in self.records if r["kind"] == "create"]
+        self.writes = [r for r in self.records if r["kind"] in ("write", "create")]
         self.after_write = self.writes[-1]["at"] if self.writes else 0
 
     def _recent(self, kind, which, after):
@@ -228,6 +255,14 @@ class Replies:
                 properties = json.loads(found.group(1))
                 rows.append(dict(properties, url=record["reply"]["url"].split("?")[0]))
         return rows
+
+    def save(self, name, record):
+        """Something the script itself keeps for the rest of the run."""
+        _save(self.folder / ("%s.json" % name), record)
+
+    def load(self, name):
+        path = self.folder / ("%s.json" % name)
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
     def page(self, which, url):
         """A fetched page as (properties, content lines), or None if not fetched since the write."""

@@ -377,7 +377,7 @@ def verdict(saved, snapshot, plan):
     """After writing to this epic: does Notion, read again, now match? None if nothing was written."""
     mine = {page_id(snapshot["epic"]["url"])}
     mine.update(page_id(row["url"]) for row in snapshot["tickets"])
-    if not any(write["page"] in mine for write in saved.writes):
+    if not any(write.get("page") in mine for write in saved.writes):
         return None
     return not (plan["changes"] or plan["lines"])
 

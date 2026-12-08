@@ -1,9 +1,9 @@
 {
-  "description": "While /sdlc:sync runs, saves Notion's replies about your two databases so the script can read them itself.",
+  "description": "While /sdlc:sync or /sdlc:ticket runs, saves Notion's replies about your two databases so the scripts can read them themselves.",
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "^mcp__.*(query-data-sources|fetch|update-page)$",
+        "matcher": "^mcp__.*(query-data-sources|fetch|update-page|create-pages)$",
         "hooks": [
           { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/replies.py\"", "timeout": 20 }
         ]
