@@ -9,6 +9,7 @@ The plugin does not create them. Field names, status names and option values mus
 | Epic | title | The epic's name |
 | Epic ID | unique ID | `EPIC-n`; the number is what the plugin uses |
 | Status | status | At least `Done` and `Dropped` among its values |
+| Done when | text | What makes the epic done. `/sdlc:refine` changes it only after the user's typed yes |
 | Tickets | relation to Tickets | Checked against the query, so no ticket is missed |
 
 ## Tickets
@@ -28,11 +29,15 @@ The plugin does not create them. Field names, status names and option values mus
 | Depends on | relation to Tickets | Two-way, shown as `Blocks` on the other side |
 | Owner | select | `Agent`, or a person. `/sdlc:implement` works only tickets owned by `Agent` |
 
-A fuller workflow also uses `Order` and `Acceptance`. No skill reads them yet; `/sdlc:ticket` leaves them and `Owner` empty.
+A fuller workflow also uses `Order` and `Acceptance`. No skill reads them yet. `/sdlc:ticket` leaves them and `Owner` empty; `/sdlc:refine` sets `Owner` to `Agent`, and fills `Acceptance` if the field exists.
 
 ## A ticket's brief
 
 `/sdlc:implement` works from the ticket's page body, because a worker may see nothing else. It uses these headings, in this order: `Goal`, `Epic done when`, `Accepted when` (the full check, including which tests prove it), `Out of scope`, `Start from`, `Merging`, `Read first` (the spec and plan paths, in backticks). It checks that each `Read first` path exists, and compares `Accepted when` at the start and at the end. Changes agreed during the work are logged under `Changes`.
+
+## A refined epic
+
+`/sdlc:refine` writes these headings on the epic page, in this order: `Problem`, `Wanted outcome`, `Constraints`, `What already exists`, `Open questions`. Each of the first four ends with a line `Inferred: …`. `Open questions` holds the questions still open, or the single word `None`. After the five sections comes the line `Refined by /sdlc:refine on YYYY-MM-DD.`. An approved change to `Done when`, or a split, is logged as a dated line under `## Changes`.
 
 ## Statuses
 

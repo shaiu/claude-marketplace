@@ -2,11 +2,12 @@
 
 Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
 
-This version has three skills:
+This version has four skills:
 
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
 - `/sdlc:implement` works one Ready ticket to an open pull request, in its own worktree.
+- `/sdlc:refine` refines an epic page, or completes a Backlog ticket's brief and moves it to Refined.
 
 ## What it reads and writes
 
@@ -14,14 +15,14 @@ This version has three skills:
 |---|---|
 | Reads from Notion | Your epics and tickets databases, and the epic page |
 | Reads from GitHub | Pull requests and branch names, only in the repos your config lists |
-| Writes to Notion | Sync: a ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page. Ticket: one new page in your tickets database. Implement: the ticket's `Status`, `Branch` and `PR`, and, only with your yes, an amended brief with a dated line under `## Changes` |
+| Writes to Notion | Sync: a ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page. Ticket: one new page in your tickets database. Implement: the ticket's `Status`, `Branch` and `PR`, and, only with your yes, an amended brief with a dated line under `## Changes`. Refine: the epic page's refined sections, and, only after your typed yes, its `Done when` or a new epic split from it; or a ticket's brief, `Status`, `Key`, `Owner`, `Repo` and `Acceptance` |
 | Writes to GitHub | Implement only: pushes the ticket's branch `epic-<n>/<key>` and opens one pull request. Sync and ticket write nothing |
 | Writes in the repo | Implement only: a worktree under `.worktrees/` (or the config's `worktrees`) on the ticket's branch |
 | Runs on your machine | Implement only: the check commands the ticket's `Accepted when` names, in the worktree |
 | Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder; deleted when the run ends. For implement, each started ticket's brief, commit and check results in `implement/TKT-n.json` there, until you delete it |
-| Never | Merges, deploys, runs a runbook step, deletes or archives, or changes an epic's properties |
+| Never | Merges, deploys, runs a runbook step, or deletes or archives. Only refine changes an epic property (`Done when`), and only after your typed yes |
 
-The rules that decide each change are code (`scripts/sync_plan.py`, `scripts/ticket.py` and `scripts/implement.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
+The rules that decide each change are code (`scripts/sync_plan.py`, `scripts/ticket.py`, `scripts/implement.py` and `scripts/refine.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
 
 The hook runs after Notion queries, page fetches, page updates and page creation (and any other tool whose name ends the same way). Unless a run of one of the skills is open in that session it does nothing. It saves only replies about the two databases in your config.
 
@@ -69,6 +70,9 @@ Without a valid config the skill stops.
 /sdlc:ticket Retry loop never backs off EPIC-3     linked to EPIC-3
 
 /sdlc:implement TKT-12                             run it in the ticket's repository
+
+/sdlc:refine EPIC-3                                refine the epic page
+/sdlc:refine TKT-12                                complete a Backlog ticket's brief
 ```
 
 ## What sync decides
@@ -110,6 +114,15 @@ It starts only when the ticket is `Ready`, its `Type` is `Task`, its `Owner` is 
 4. **Finish.** Only if those checks passed at the current commit: pushes the branch and opens the pull request. Its description starts with the brief as read, and when it was read; then any changes to the ticket, the acceptance as first read if it changed, what was done, each check with its output, the plugin version, and the lines `Epic: EPIC-n`, `Ticket: TKT-n`, `Task: <key>`. With `Hold until` filled, the pull request is a draft titled `HOLD until <step>: <title>` and the ticket becomes `Held`; otherwise `In review`, with the `PR` link.
 
 Each Notion write is read back. If the session ends midway, running `/sdlc:implement TKT-n` again on the same machine picks up the worktree. It never opens a second pull request for the same branch, and it never merges.
+
+## What refine does
+
+It reads first: the epic or ticket in Notion, then the repository's `CLAUDE.md`, decision records and the code involved. Then it reports what already exists, with paths, and asks its open questions in one batch, each with a recommendation. Nothing is written until you have answered.
+
+- **An epic** (not `Done` or `Dropped`) gets five sections on its page: `Problem`, `Wanted outcome`, `Constraints`, `What already exists`, `Open questions`. Each one says what in it was inferred. They end with `Refined by /sdlc:refine on <date>.` The first time, they are inserted before `## Sync log`, or at the end of the page. After that, they are updated in place. Other text on the page is never touched, and the check confirms that.
+- **`Done when`** and **a split into a new epic** change only after you type `yes <code>`, using the code that refine shows you. A hook records that reply (only whether it names the code, not its text), so Claude cannot approve the change for you. The change is logged as a dated line under `## Changes` on the epic. A `Done when` that changes any other way fails the check.
+- **A ticket** must be a Backlog `Task` under one open epic, and in this repository. It gets the brief: `Goal`, `Epic done when` (copied from the epic by the script), `Accepted when`, `Out of scope`, `Start from`, `Merging`, `Read first`. The brief goes above the text the ticket was filed with. The ticket's `Status` becomes `Refined`, `Owner` becomes `Agent`, and it gets a `Key` unique in its epic. It also gets `Repo` if that is empty, and `Acceptance` if the database has that field.
+- Paths named under `What already exists`, `Start from` and `Read first` must exist in the repository.
 
 ## Limits
 

@@ -2,7 +2,7 @@
 """Keep what Notion returned during a run, so no ticket data passes through the model.
 
 Run as a PostToolUse hook, it saves the replies about the configured databases, and only while a
-run of /sdlc:sync, /sdlc:ticket or /sdlc:implement is open for the session. Their scripts read them back.
+run of /sdlc:sync, /sdlc:ticket, /sdlc:implement or /sdlc:refine is open for the session. Their scripts read them back.
 """
 
 from __future__ import annotations
@@ -133,14 +133,16 @@ def _record(payload, notion):
 
     if re.search(r"create[-_]pages$", tool):
         parent = tool_input.get("parent") or {}
-        if not isinstance(parent, dict) or bare(parent.get("data_source_id")) != bare(notion["tickets"]):
+        into = bare(parent.get("data_source_id")) if isinstance(parent, dict) else None
+        which = {bare(notion["tickets"]): "tickets", bare(notion["epics"]): "epics"}.get(into)
+        if which is None:
             return None
         reply = _reply(payload) or {}
         created = [str(p.get("url") or p.get("id")).split("?")[0]
                    for p in reply.get("pages") or [] if isinstance(p, dict)]
         # a create that returned no page (failed, or left to run in the background) still counts:
         # filing again could make a second ticket
-        return {"kind": "create", "pages": created, "reply": reply}
+        return {"kind": "create", "which": which, "pages": created, "reply": reply}
 
     if re.search(r"query[-_]data[-_]sources$", tool):
         asked = tool_input.get("data", tool_input)
@@ -187,7 +189,8 @@ def _reply(payload):
 
 # --- reading them back -------------------------------------------------------
 
-SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py", "implement": "implement.py"}
+SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py", "implement": "implement.py",
+           "refine": "refine.py"}
 
 
 class Replies:
