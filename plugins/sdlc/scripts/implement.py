@@ -3,7 +3,7 @@
 
     implement.py begin TKT-n --phase start|amend|finish   open a run; prints the reads to make
     implement.py start    gate the ticket, make its worktree, print the In progress write
-    implement.py amend    a change to the ticket, agreed by the user, on stdin as {"what", "why"}
+    implement.py amend    a change to the ticket, agreed by the user, on stdin as "What: ..." and "Why: ..."
     implement.py verify TKT-n   run the checks (commands on stdin) at the worktree's commit
     implement.py finish   push, open the pull request (summary on stdin), print the status write
     implement.py check    compare the ticket, fetched again, with the write just made
@@ -383,21 +383,29 @@ def start(args):
 
 # --- amend -------------------------------------------------------------------
 
+def what_and_why(text, thing):
+    """A change agreed by the user, given as two lines, "What: ..." then "Why: ...".
+
+    Plain lines, not JSON: Claude Code refuses a shell command holding a JSON heredoc.
+    A line may wrap; each part is folded to one line.
+    """
+    asked = re.match(r"\s*What:\s*(.*?)\s*\n\s*Why:\s*(.*?)\s*$", text,
+                     re.DOTALL | re.IGNORECASE)
+    what, why = (" ".join(g.split()) for g in asked.groups()) if asked else ("", "")
+    if not what or not why:
+        raise Stop("Give the change on stdin as two lines: \"What: <what changes in the %s>\" "
+                   "and \"Why: <the reason>\"." % thing)
+    no_secrets(what, why)
+    return what, why
+
+
 def amend(args):
     saved, number = opened(args, "amend")
     state = load_state(args.data, number)
     if state.get("pr"):
         raise Stop("TKT-%d already has a pull request; change it there, not the ticket." % number)
     _, content = fetched_ticket(saved, state["url"])
-    try:
-        asked = json.loads(sys.stdin.read())
-    except ValueError:
-        raise Stop('Give the change on stdin as JSON: {"what": "...", "why": "..."}')
-    what = " ".join(str(asked.get("what") or "").split())
-    why = " ".join(str(asked.get("why") or "").split())
-    if not what or not why:
-        raise Stop('Both "what" changed and "why" are needed.')
-    no_secrets(what, why)
+    what, why = what_and_why(sys.stdin.read(), "ticket")
     line = "- %s: %s Reason: %s (/sdlc:implement, agreed by the user)" % (
         date.today().isoformat(), what, why)
     has_heading = any((HEADING.match(l) or [None, ""])[1].strip("*: ").lower() == "changes"

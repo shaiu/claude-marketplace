@@ -506,9 +506,9 @@ class Amend(ImplementHarness):
         worktree = self.committed(self.started())
         self.ok(self.implement("begin", "TKT-12", "--phase", "amend"))
         self.fetch(self.row(Status="In progress"))
-        amend = self.ok(self.implement("amend", stdin=json.dumps(
-            {"what": "Accepted when now needs two retries, not three.",
-             "why": "The API allows two."})))
+        amend = self.ok(self.implement("amend", stdin=(
+            "What: Accepted when now needs two retries,\n  not three.\n"
+            "Why: The API allows two.\n")))
         self.assertEqual(amend["url"], URL)
         self.assertEqual(amend["heading"], "## Changes")
         self.assertFalse(amend["has_heading"])
@@ -531,7 +531,7 @@ class Amend(ImplementHarness):
         self.started()
         self.ok(self.implement("begin", "TKT-12", "--phase", "amend"))
         self.fetch(self.row(Status="In progress"))
-        self.ok(self.implement("amend", stdin=json.dumps({"what": "x y z", "why": "because"})))
+        self.ok(self.implement("amend", stdin="What: x y z\nWhy: because\n"))
         self.write()
         self.fetch(self.row(Status="In progress"))
         self.assertFalse(self.ok(self.implement("check"))["verified"])
@@ -540,7 +540,16 @@ class Amend(ImplementHarness):
         self.started()
         self.ok(self.implement("begin", "TKT-12", "--phase", "amend"))
         self.fetch(self.row(Status="In progress"))
-        self.stops(self.implement("amend", stdin=json.dumps({"what": "x"})), "why")
+        self.stops(self.implement("amend", stdin="What: x\n"), "two lines")
+
+    def test_amend_does_not_take_json(self):
+        # A shell command holding a JSON heredoc is refused by Claude Code's checks,
+        # so the skill passes plain lines; JSON is no longer read.
+        self.started()
+        self.ok(self.implement("begin", "TKT-12", "--phase", "amend"))
+        self.fetch(self.row(Status="In progress"))
+        self.stops(self.implement("amend", stdin=json.dumps({"what": "x", "why": "y"})),
+                   "two lines")
 
 
 class Phases(ImplementHarness):

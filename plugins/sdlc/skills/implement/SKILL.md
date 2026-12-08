@@ -59,10 +59,11 @@ Work only in the `worktree` folder, on its branch. Build what the brief's Goal a
 ### Amend (only after the user's yes)
 
 1. `implement.py begin $ARGUMENTS --phase amend <run>`, then fetch the page it lists.
-2. Pass the change:
+2. Pass the change, as two lines:
    ```bash
    implement.py amend <run> <<'SDLC_AMEND'
-   {"what": "<what changes in the ticket, in one sentence>", "why": "<the reason>"}
+   What: <what changes in the ticket, in one sentence>
+   Why: <the reason>
    SDLC_AMEND
    ```
 3. Edit the brief's text on the ticket as agreed, with `update-page`. Then add `line` as a bullet under the `heading` with `insert_content`; if `has_heading` is false, add the heading at the end of the page first. Never use `replace_content`.

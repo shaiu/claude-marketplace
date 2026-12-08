@@ -32,7 +32,7 @@ from pathlib import Path
 
 import replies
 from implement import (HEADING, PR_LINK, gh, git, main_checkout, origin_repo, plain, run,
-                       section, version)
+                       section, version, what_and_why)
 from replies import NEEDED, Need, Stop, page_id, relation
 from sync_plan import BRANCH_KEY, load_config
 from ticket import FILE_LIKE, as_code, flat, no_secrets
@@ -319,13 +319,7 @@ def epic_change(args):
     if state.get("approved"):
         raise Stop("The plan for EPIC-%d is already approved. Changing the epic now means "
                    "planning again; ask the user." % number)
-    asked = re.match(r"\s*What:\s*(.*?)\s*\n\s*Why:\s*(.*?)\s*$", sys.stdin.read(),
-                     re.DOTALL | re.IGNORECASE)
-    what, why = (" ".join(g.split()) for g in asked.groups()) if asked else ("", "")
-    if not what or not why:
-        raise Stop("Give the change on stdin as two lines: \"What: <what changes>\" and "
-                   "\"Why: <the reason>\".")
-    no_secrets(what, why)
+    what, why = what_and_why(sys.stdin.read(), "epic")
     line = "Changed by /sdlc:plan on %s, agreed by the user: %s Reason: %s" % (
         date.today().isoformat(), what, why)
     saved.save("expect", {"line": line})
