@@ -74,6 +74,10 @@ def config_problems(config):
         value = str(notion.get(name, ""))
         if not value.startswith("https://") or "?v=" not in value or "<" in value:
             problems.append('"notion.%s" must be the link to a saved view (it contains ?v=)' % name)
+    worktrees = config.get("worktrees", ".worktrees")
+    if (not isinstance(worktrees, str) or not worktrees.strip() or worktrees.startswith(("/", "~"))
+            or ".." in worktrees.replace("\\", "/").split("/")):
+        problems.append('"worktrees" must be a folder inside the repository, such as ".worktrees"')
     repos = config.get("repos")
     if not isinstance(repos, list) or not repos:
         problems.append('"repos" must list at least one repository')

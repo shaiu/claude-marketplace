@@ -2,7 +2,7 @@
 """Keep what Notion returned during a run, so no ticket data passes through the model.
 
 Run as a PostToolUse hook, it saves the replies about the configured databases, and only while a
-run of /sdlc:sync or /sdlc:ticket is open for the session. Their scripts read them back.
+run of /sdlc:sync, /sdlc:ticket or /sdlc:implement is open for the session. Their scripts read them back.
 """
 
 from __future__ import annotations
@@ -187,7 +187,7 @@ def _reply(payload):
 
 # --- reading them back -------------------------------------------------------
 
-SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py"}
+SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py", "implement": "implement.py"}
 
 
 class Replies:

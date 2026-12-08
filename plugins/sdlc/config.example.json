@@ -6,6 +6,7 @@
     "epicsView": "https://app.notion.com/p/<epics-database-id>?v=<view-id>",
     "ticketsView": "https://app.notion.com/p/<tickets-database-id>?v=<view-id>"
   },
+  "worktrees": ".worktrees",
   "repos": [
     { "name": "<owner>/<repo>", "defaultBranch": "main" }
   ]

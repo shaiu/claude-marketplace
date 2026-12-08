@@ -26,8 +26,13 @@ The plugin does not create them. Field names, status names and option values mus
 | PR | URL | The pull request |
 | Hold until | text | What must happen before this merges |
 | Depends on | relation to Tickets | Two-way, shown as `Blocks` on the other side |
+| Owner | select | `Agent`, or a person. `/sdlc:implement` works only tickets owned by `Agent` |
 
-A fuller workflow also uses `Owner`, `Order` and `Acceptance`. `/sdlc:sync` does not read them, and `/sdlc:ticket` leaves them empty.
+A fuller workflow also uses `Order` and `Acceptance`. No skill reads them yet; `/sdlc:ticket` leaves them and `Owner` empty.
+
+## A ticket's brief
+
+`/sdlc:implement` works from the ticket's page body, because a worker may see nothing else. It uses these headings, in this order: `Goal`, `Epic done when`, `Accepted when` (the full check, including which tests prove it), `Out of scope`, `Start from`, `Merging`, `Read first` (the spec and plan paths, in backticks). It checks that each `Read first` path exists, and compares `Accepted when` at the start and at the end. Changes agreed during the work are logged under `Changes`.
 
 ## Statuses
 

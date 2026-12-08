@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""Work one ticket to an open pull request for /sdlc:implement. Notion is read through the hook.
+
+    implement.py begin TKT-n --phase start|amend|finish   open a run; prints the reads to make
+    implement.py start    gate the ticket, make its worktree, print the In progress write
+    implement.py amend    a change to the ticket, agreed by the user, on stdin as {"what", "why"}
+    implement.py verify TKT-n   run the checks (commands on stdin) at the worktree's commit
+    implement.py finish   push, open the pull request (summary on stdin), print the status write
+    implement.py check    compare the ticket, fetched again, with the write just made
+    implement.py end      close the run; the ticket's state stays for the next phase
+
+All take --data <plugin data folder>; all but verify take --session <session id>.
+Exit codes: 0 ok, 2 stop (write nothing), 3 Notion must first be read as {"need": [...]} says.
+A ticket's state between phases is kept in <data>/implement/TKT-n.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import replies
+from replies import NEEDED, Need, Stop, page_id, relation
+from sync_plan import BRANCH_KEY, load_config
+from ticket import GITHUB_REMOTE, flat, no_secrets
+
+PLUGIN = Path(__file__).resolve().parent.parent
+TICKET_ID = re.compile(r"^\s*(?:TKT-)?(\d+)\s*$", re.IGNORECASE)
+HEADING = re.compile(r"^\s*#{1,6}\s+(?:\d+\.\s*)?(.*?)\s*$")
+PR_LINK = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
+CHECK_TIMEOUT = 30 * 60
+TAIL_LINES = 30
+TAIL_CHARS = 3000
+MOST_SUMMARY = 3000
+
+
+# --- small helpers -----------------------------------------------------------
+
+def run(command, cwd=None, timeout=300):
+    try:
+        done = subprocess.run(command, cwd=str(cwd) if cwd else None, capture_output=True,
+                              encoding="utf-8", timeout=timeout)
+    except FileNotFoundError:
+        raise Stop("%s is not installed." % command[0])
+    except subprocess.TimeoutExpired:
+        raise Stop("Timed out: %s" % " ".join(command))
+    return done
+
+
+def git(cwd, *args):
+    done = run(["git", "-C", str(cwd), *args])
+    if done.returncode != 0:
+        raise Stop("git %s failed: %s" % (" ".join(args), done.stderr.strip()))
+    return done.stdout.strip()
+
+
+def gh(*args):
+    done = run(["gh", *args], timeout=120)
+    if done.returncode != 0:
+        raise Stop("gh failed: gh %s\n%s" % (" ".join(args[:2]), done.stderr.strip()))
+    return done.stdout
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def version():
+    return json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+
+
+def ticket_number(text):
+    found = TICKET_ID.match(str(text))
+    if not found:
+        raise Stop("Name one ticket: /sdlc:implement TKT-n")
+    return int(found.group(1))
+
+
+def single(value):
+    """A select or person value however Notion wraps it: a string, a list, or a list in a string."""
+    values = relation(value) if value else []
+    return values[0] if len(values) == 1 else ("" if not values else ", ".join(values))
+
+
+def section(lines, name):
+    """The text under a heading of the brief, or None if there is no such heading."""
+    found = None
+    for line in lines:
+        heading = HEADING.match(line)
+        if heading:
+            if found is not None:
+                break
+            if heading.group(1).strip("*: ").lower() == name.lower():
+                found = []
+            continue
+        if found is not None:
+            found.append(line)
+    return "\n".join(found).strip() if found is not None else None
+
+
+def read_first(brief, worktree):
+    # Notion's fetch shows inline code as <code>...</code>; a brief written by hand uses backticks
+    text = re.sub(r"</?code>", "`", section(brief.splitlines(), "Read first") or "")
+    paths = []
+    for line in text.splitlines():
+        quoted = re.findall(r"`([^`\s]+)`", line)
+        bare = re.sub(r"<[^>]+>", "", line).strip("-*• \t")
+        paths += quoted or ([bare] if bare and " " not in bare else [])
+    return [{"path": path, "exists": (Path(worktree) / path).exists()} for path in paths]
+
+
+# --- the ticket's state, kept between phases ---------------------------------
+
+def state_path(data, number):
+    if not data or "$" in str(data):
+        raise Stop("--data must be the plugin's data folder.")
+    return Path(data) / "implement" / ("TKT-%d.json" % number)
+
+
+def load_state(data, number):
+    path = state_path(data, number)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def save_state(data, state):
+    path = state_path(data, state["number"])
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    replies._save(path, state)
+
+
+# --- where the session is ----------------------------------------------------
+
+def main_checkout():
+    """The repository's main folder, also when the session is inside one of its worktrees."""
+    common = run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"])
+    if common.returncode != 0:
+        raise Stop("Run this from inside the ticket's repository.")
+    return Path(common.stdout.strip()).parent
+
+
+def origin_repo(root):
+    # the URL as configured, before any insteadOf rewriting
+    url = run(["git", "-C", str(root), "config", "--get", "remote.origin.url"]).stdout.strip()
+    found = GITHUB_REMOTE.search(url)
+    return found.group(1) if found else None
+
+
+# --- begin -------------------------------------------------------------------
+
+def begin(args):
+    os.chdir(main_checkout())  # the config of the main checkout, also from inside a worktree
+    config = load_config()
+    number = ticket_number(args.ticket)
+    state = load_state(args.data, number)
+    if args.phase != "start" and state is None:
+        raise Stop("TKT-%d has not been started on this machine. Run /sdlc:implement TKT-%d first."
+                   % (number, number))
+    replies.begin(args.data, args.session, config, "implement",
+                  {"ticket": number, "phase": args.phase})
+    if args.phase == "start":
+        read = ['Query the tickets view (mode "view", page_size 100, filter_properties: %s): %s'
+                % (", ".join(NEEDED["tickets"]), config["notion"]["ticketsView"]),
+                'Query the epics view (mode "view", page_size 100, filter_properties: %s): %s'
+                % (", ".join(NEEDED["epics"]), config["notion"]["epicsView"])]
+    else:
+        read = ["Fetch the ticket page: %s" % state["url"]]
+    return {"ticket": "TKT-%d" % number, "phase": args.phase, "read": read}
+
+
+def opened(args, phase):
+    saved = replies.Replies(args.data, args.session, "implement")
+    if saved.details.get("phase") != phase:
+        raise Stop("The run open in this session is for the %s step, not %s. Run `implement.py "
+                   "begin TKT-n --phase %s` first." % (saved.details.get("phase"), phase, phase))
+    return saved, saved.details["ticket"]
+
+
+def fetched_ticket(saved, url):
+    found = saved.page("tickets", url)
+    if found is None:
+        raise Need(["Fetch the ticket page: %s" % url])
+    return found
+
+
+# --- start -------------------------------------------------------------------
+
+def start(args):
+    saved, number = opened(args, "start")
+    config = saved.config
+    views, wanted = {}, []
+    for which in ("tickets", "epics"):
+        try:
+            views[which] = saved.view(which, 0)
+        except Need as need:
+            wanted += need.reads
+    if wanted:
+        raise Need(wanted)
+    rows = views["tickets"]
+    row = next((r for r in rows if replies._number(r.get("Ticket ID")) == number), None)
+    if row is None:
+        raise Stop("TKT-%d is not in the tickets view." % number)
+    url = row["url"].split("?")[0]
+    properties, content = fetched_ticket(saved, url)
+    brief = "\n".join(content)
+    name = "TKT-%d" % number
+    state = load_state(args.data, number)
+    status = str(properties.get("Status") or "")
+
+    if state and state.get("pr"):
+        raise Stop("%s already has a pull request (%s). Run the finish step, or /sdlc:sync."
+                   % (name, state["pr"]))
+    if str(properties.get("Type") or "") != "Task":
+        raise Stop("%s is a %s, not a Task. A person runs those; this command never does."
+                   % (name, properties.get("Type") or "ticket with no Type"))
+    if "Owner" not in properties:
+        raise Stop("%s has no Owner field. Add Owner (Agent, or a person) to the tickets database."
+                   % name)
+    owner = single(properties.get("Owner"))
+    if owner != "Agent":
+        raise Stop("%s is owned by %s, not Agent." % (name, owner or "nobody"))
+    allowed = ("Ready", "In progress") if state else ("Ready",)
+    if status not in allowed:
+        raise Stop("%s is %s, not Ready." % (name, status or "without a status"))
+
+    epics = relation(properties.get("Epic"))
+    if len(epics) != 1:
+        raise Stop("%s is not linked to an epic (or to more than one), so it has no branch name."
+                   % name)
+    epic_row = next((r for r in views["epics"] if page_id(r["url"]) == page_id(epics[0])), None)
+    if epic_row is None:
+        raise Stop("%s's epic is not in the epics view." % name)
+    epic = replies._number(epic_row.get("Epic ID"))
+    if str(epic_row.get("Status") or "") in ("Done", "Dropped"):
+        raise Stop("EPIC-%d is %s. Nothing was started." % (epic, epic_row.get("Status")))
+
+    key = str(properties.get("Key") or "").strip()
+    if not BRANCH_KEY.fullmatch(key):
+        raise Stop("%s has no valid Key, so it has no branch name. Give it a short key "
+                   "(letters, digits, - and _)." % name)
+    twins = ["TKT-%s" % replies._number(r.get("Ticket ID")) for r in rows
+             if page_id(r["url"]) != page_id(url) and str(r.get("Key") or "").strip() == key
+             and page_id(epics[0]) in map(page_id, relation(r.get("Epic")))]
+    if twins:
+        raise Stop("%s also has the key %r in EPIC-%d. Keys must be unique within an epic."
+                   % (", ".join(twins), key, epic))
+
+    repo = str(properties.get("Repo") or "")
+    listed = {r["name"].lower(): r for r in config["repos"]}
+    if repo.lower() not in listed:
+        raise Stop("%s's Repo (%s) is not in .claude/sdlc.json." % (name, repo or "empty"))
+    repo, default = listed[repo.lower()]["name"], listed[repo.lower()]["defaultBranch"]
+    root = main_checkout()
+    here = origin_repo(root)
+    if (here or "").lower() != repo.lower():
+        raise Stop("%s is in %s, but this session is in %s. Run it from a checkout of %s."
+                   % (name, repo, here or "a repository with no GitHub origin", repo))
+
+    by_id = {page_id(r["url"]): r for r in rows}
+    blocked, missing = [], []
+    for dep_url in relation(properties.get("Depends on")):
+        dep = by_id.get(page_id(dep_url))
+        if dep is None:
+            found = saved.page("tickets", dep_url)
+            if found is None:
+                missing.append("Fetch the ticket page: %s" % dep_url.split("?")[0])
+                continue
+            dep = found[0]
+        if dep.get("Status") != "Done":
+            blocked.append("TKT-%s is %s" % (replies._number(dep.get("Ticket ID")),
+                                             dep.get("Status") or "without a status"))
+    if missing:
+        raise Need(missing)
+    if blocked:
+        raise Stop("%s waits on its dependencies: %s." % (name, "; ".join(blocked)))
+
+    branch = "epic-%d/%s" % (epic, key)
+    folder = config.get("worktrees", ".worktrees")
+    worktree = root / folder / ("epic-%d-%s" % (epic, key))
+    hold = str(properties.get("Hold until") or "").strip() or None
+
+    if state:
+        if state["repo"].lower() != repo.lower() or state["branch"] != branch:
+            raise Stop("%s was started here as %s in %s; it is now %s in %s. Ask the user."
+                       % (name, state["branch"], state["repo"], branch, repo))
+        worktree = Path(state["worktree"])
+        if not worktree.is_dir() or git(worktree, "branch", "--show-current") != branch:
+            raise Stop("%s was started on this machine, but its worktree %s is gone or not on %s. "
+                       "Ask the user; to start over, they remove %s."
+                       % (name, worktree, branch, state_path(args.data, number)))
+        resumed = True
+    else:
+        if run(["git", "-C", str(root), "check-ignore", "-q",
+                str(Path(folder) / "x")]).returncode != 0:
+            raise Stop("The worktree folder %s/ is not ignored by git. Add it to .gitignore "
+                       "(or .git/info/exclude) first." % folder)
+        if worktree.exists():
+            raise Stop("%s already exists. Ask the user." % worktree)
+        if run(["git", "-C", str(root), "show-ref", "--verify", "--quiet",
+                "refs/heads/" + branch]).returncode == 0:
+            raise Stop("The branch %s already exists in this checkout. Someone may have started "
+                       "%s; ask the user." % (branch, name))
+        if git(root, "ls-remote", "--heads", "origin", "refs/heads/" + branch):
+            raise Stop("The branch %s already exists on GitHub. Someone may have started %s; "
+                       "ask the user." % (branch, name))
+        tracking = "refs/remotes/origin/" + default
+        git(root, "fetch", "-q", "origin", "+refs/heads/%s:%s" % (default, tracking))
+        git(root, "worktree", "add", "-q", "--no-track", "-b", branch, str(worktree), tracking)
+        state = {
+            "number": number, "url": url, "title": str(properties.get("Ticket") or ""),
+            "epic": epic, "key": key, "repo": repo, "default": default, "branch": branch,
+            "worktree": str(worktree), "base": git(worktree, "rev-parse", "HEAD"),
+            "brief": brief, "first_brief": brief, "read_at": now(), "amendments": [],
+        }
+        save_state(args.data, state)
+        resumed = False
+
+    update = None
+    if status != "In progress" or str(properties.get("Branch") or "") != branch:
+        update = {"url": url, "set": {"Status": "In progress", "Branch": branch}}
+    saved.save("expect", {"Status": "In progress", "Branch": branch})
+    return {
+        "ticket": name, "epic": "EPIC-%d" % epic, "title": state["title"], "repo": repo,
+        "branch": branch, "worktree": str(worktree), "resumed": resumed, "hold": hold,
+        "brief": state["brief"], "read_first": read_first(state["brief"], worktree),
+        "update": update,
+    }
+
+
+# --- amend -------------------------------------------------------------------
+
+def amend(args):
+    saved, number = opened(args, "amend")
+    state = load_state(args.data, number)
+    if state.get("pr"):
+        raise Stop("TKT-%d already has a pull request; change it there, not the ticket." % number)
+    _, content = fetched_ticket(saved, state["url"])
+    try:
+        asked = json.loads(sys.stdin.read())
+    except ValueError:
+        raise Stop('Give the change on stdin as JSON: {"what": "...", "why": "..."}')
+    what = " ".join(str(asked.get("what") or "").split())
+    why = " ".join(str(asked.get("why") or "").split())
+    if not what or not why:
+        raise Stop('Both "what" changed and "why" are needed.')
+    no_secrets(what, why)
+    line = "- %s: %s Reason: %s (/sdlc:implement, agreed by the user)" % (
+        date.today().isoformat(), what, why)
+    has_heading = any((HEADING.match(l) or [None, ""])[1].strip("*: ").lower() == "changes"
+                      for l in content)
+    saved.save("expect", {"line": line, "what": what, "why": why})
+    return {"url": state["url"], "heading": "## Changes", "has_heading": has_heading, "line": line}
+
+
+# --- verify ------------------------------------------------------------------
+
+def verify(args):
+    number = ticket_number(args.ticket)
+    state = load_state(args.data, number)
+    if state is None:
+        raise Stop("TKT-%d has not been started on this machine." % number)
+    worktree = Path(state["worktree"])
+    if not worktree.is_dir():
+        raise Stop("The worktree %s is gone." % worktree)
+    dirty = git(worktree, "status", "--porcelain")
+    if dirty:
+        raise Stop("The checks must run on exactly the commit. In %s, commit, delete or git-ignore "
+                   "first:\n%s" % (worktree, dirty))
+    commands = [line.strip() for line in sys.stdin.read().splitlines()
+                if line.strip() and not line.strip().startswith("#")]
+    if not commands:
+        raise Stop("Give the check commands on stdin, one per line: the tests the brief's "
+                   "Accepted when names.")
+    commit = git(worktree, "rev-parse", "HEAD")
+    results = []
+    for command in commands:
+        try:
+            done = subprocess.run(["bash", "-c", command], cwd=str(worktree), capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT)
+            code, output = done.returncode, done.stdout + done.stderr
+        except subprocess.TimeoutExpired:
+            code, output = -1, "timed out after %d seconds" % CHECK_TIMEOUT
+        tail = "\n".join(output.rstrip().splitlines()[-TAIL_LINES:])[-TAIL_CHARS:]
+        results.append({"command": command, "exit": code, "tail": tail})
+    notes = []
+    moved = git(worktree, "rev-parse", "HEAD") != commit
+    if moved:
+        notes.append("The commit changed while the checks ran.")
+    # the tree was clean before the checks, so every untracked file now is one they made
+    left = git(worktree, "clean", "-fd", "--dry-run")
+    if left:
+        git(worktree, "clean", "-fdq")
+        notes.append("Removed what the checks left in the worktree: %s"
+                     % ", ".join(line.replace("Would remove ", "") for line in left.splitlines()))
+    passed = not moved and all(r["exit"] == 0 for r in results)
+    state["verify"] = {"commit": commit, "at": now(), "passed": passed, "results": results}
+    save_state(args.data, state)
+    return {"commit": commit, "passed": passed, "notes": notes,
+            "results": [{"command": r["command"], "exit": r["exit"]} for r in results]}
+
+
+# --- finish ------------------------------------------------------------------
+
+def pr_body(state, summary, changed):
+    lines = ["## Brief, as read from Notion",
+             "Read at %s from TKT-%d (%s). Notion has no review gate, so this is the brief the "
+             "work was done against." % (state["read_at"], state["number"], state["url"]),
+             "", state["brief"], ""]
+    if changed:
+        lines += ["## Note", "The brief changed in Notion after it was read. The copy above is "
+                  "the one this work follows; see the ticket for the current text.", ""]
+    if state["amendments"]:
+        lines += ["## Changes to the ticket during this work"]
+        lines += [a["line"] for a in state["amendments"]] + [""]
+    first = section(state["first_brief"].splitlines(), "Accepted when")
+    latest = section(state["brief"].splitlines(), "Accepted when")
+    if flat(first or "") != flat(latest or ""):
+        lines += ["## Acceptance changed", "When work started, Accepted when said:", "",
+                  first or "(nothing)", "", "It now says what the brief above shows.", ""]
+    lines += ["## What was done", summary, "", "## Verification",
+              "At commit `%s` (%s):" % (state["verify"]["commit"][:12], state["verify"]["at"])]
+    for result in state["verify"]["results"]:
+        lines += ["", "- `%s`: exit %d" % (result["command"], result["exit"]), "",
+                  "~~~", result["tail"] or "(no output)", "~~~"]
+    lines += ["", "Opened by /sdlc:implement (sdlc %s) on %s." % (version(), date.today().isoformat()),
+              "", "Epic: EPIC-%d" % state["epic"], "Ticket: TKT-%d" % state["number"],
+              "Task: %s" % state["key"]]
+    return "\n".join(lines) + "\n"
+
+
+def finish(args):
+    saved, number = opened(args, "finish")
+    state = load_state(args.data, number)
+    properties, content = fetched_ticket(saved, state["url"])
+    status = str(properties.get("Status") or "")
+    hold = str(properties.get("Hold until") or "").strip() or None
+    notes = []
+
+    if state.get("pr"):
+        if status not in ("In progress", "Held", "In review"):
+            raise Stop("TKT-%d is %s; its pull request is %s. Ask the user."
+                       % (number, status, state["pr"]))
+        target = state["target"]
+    else:
+        if status != "In progress":
+            raise Stop("TKT-%d is %s, not In progress. Someone changed it; ask the user."
+                       % (number, status or "without a status"))
+        summary = sys.stdin.read().strip()
+        if not summary:
+            raise Stop("Give a short account of what was done on stdin.")
+        if len(summary) > MOST_SUMMARY:
+            raise Stop("Keep the account under %d characters." % MOST_SUMMARY)
+        worktree = Path(state["worktree"])
+        if not worktree.is_dir() or git(worktree, "branch", "--show-current") != state["branch"]:
+            raise Stop("The worktree %s is gone or not on %s." % (worktree, state["branch"]))
+        # untracked files are not pushed: the checks ran on a tree equal to the commit, and
+        # what they leave behind (caches, reports) changes nothing in the pull request
+        changed = git(worktree, "status", "--porcelain", "--untracked-files=no")
+        if changed:
+            raise Stop("Commit or undo these changes in %s first:\n%s" % (worktree, changed))
+        left = git(worktree, "status", "--porcelain", "--untracked-files=normal")
+        left = [line[3:] for line in left.splitlines() if line.startswith("??")]
+        if left:
+            notes.append("Not in the pull request (untracked in the worktree): %s"
+                         % ", ".join(left))
+        head = git(worktree, "rev-parse", "HEAD")
+        if git(worktree, "rev-list", "--count", "%s..HEAD" % state["base"]) == "0":
+            raise Stop("The branch has no commits; there is nothing to open a pull request for.")
+        checked = state.get("verify")
+        if not checked or checked["commit"] != head:
+            raise Stop("The checks have not run at the current commit. Run `implement.py verify` "
+                       "again.")
+        if not checked["passed"]:
+            raise Stop("The last checks did not pass. Fix the code, or stop and report.")
+        no_secrets(summary, *(r["tail"] for r in checked["results"]))
+
+        changed = flat("\n".join(content)) != flat(state["brief"])
+        if changed:
+            notes.append("The brief changed in Notion after it was read; the pull request says so.")
+        title = state["title"] if not hold else "HOLD until %s: %s" % (hold, state["title"])
+        body = pr_body(state, summary, changed)
+
+        git(worktree, "push", "-q", "-u", "origin", state["branch"])
+        existing = json.loads(gh("pr", "list", "-R", state["repo"], "--head", state["branch"],
+                                 "--state", "open", "--json", "url,isDraft") or "[]")
+        if existing:
+            url, draft = existing[0]["url"], bool(existing[0].get("isDraft"))
+            notes.append("A pull request was already open for %s; it was kept, not opened again."
+                         % state["branch"])
+            if hold and not draft:
+                notes.append("The ticket has a hold, but that pull request is not a draft. "
+                             "Mark it as a draft by hand.")
+        else:
+            with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
+                                             encoding="utf-8") as file:
+                file.write(body)
+            try:
+                command = ["pr", "create", "-R", state["repo"], "--base", state["default"],
+                           "--head", state["branch"], "--title", title, "--body-file", file.name]
+                out = gh(*(command + (["--draft"] if hold else [])))
+            finally:
+                os.unlink(file.name)
+            links = PR_LINK.findall(out)
+            if not links:
+                raise Stop("gh did not print the pull request's URL:\n%s" % out.strip())
+            url, draft = links[-1], bool(hold)
+        target = "Held" if hold else "In review"
+        state.update(pr=url, draft=draft, target=target, summary=summary)
+        save_state(args.data, state)
+
+    saved.save("expect", {"Status": target, "PR": state["pr"]})
+    update = None
+    if status != target or str(properties.get("PR") or "") != state["pr"]:
+        update = {"url": state["url"], "set": {"Status": target, "PR": state["pr"]}}
+    return {"ticket": "TKT-%d" % number, "pr": state["pr"], "draft": state["draft"],
+            "update": update, "notes": notes}
+
+
+# --- check -------------------------------------------------------------------
+
+def check(args):
+    saved = replies.Replies(args.data, args.session, "implement")
+    number, phase = saved.details["ticket"], saved.details["phase"]
+    expect = saved.load("expect")
+    if expect is None:
+        raise Stop("Nothing to check: run the %s step first." % phase)
+    if not saved.writes:
+        raise Stop("No write to Notion was saved in this run. If you made one, Claude Code must "
+                   "be restarted after installing or updating the plugin, and hooks must be allowed.")
+    state = load_state(args.data, number)
+    properties, content = fetched_ticket(saved, state["url"])
+    problems = []
+    if phase == "amend":
+        if flat(expect["line"]) not in flat("\n".join(content)):
+            problems.append("the Changes line is not on the ticket")
+        else:
+            state["brief"] = "\n".join(content)
+            state["read_at"] = now()
+            state["amendments"].append({"line": expect["line"], "what": expect["what"],
+                                        "why": expect["why"]})
+            save_state(args.data, state)
+    else:
+        for name, wanted in expect.items():
+            if str(properties.get(name) or "") != wanted:
+                problems.append('%s is "%s", not "%s"' % (name, properties.get(name) or "", wanted))
+    return {"verified": not problems, "problems": problems}
+
+
+# --- command line ------------------------------------------------------------
+
+def arguments(argv):
+    parser = argparse.ArgumentParser(prog="implement.py")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("begin", "start", "amend", "verify", "finish", "check", "end"):
+        command = commands.add_parser(name)
+        command.add_argument("--data", required=True)
+        if name in ("begin", "verify"):
+            command.add_argument("ticket")
+        if name == "begin":
+            command.add_argument("--phase", required=True, choices=("start", "amend", "finish"))
+        command.add_argument("--session", required=name != "verify")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    args = arguments(argv)
+    try:
+        if args.command == "end":
+            replies.end(args.data, args.session)
+            result = {"ended": True}
+        else:
+            result = {"begin": begin, "start": start, "amend": amend, "verify": verify,
+                      "finish": finish, "check": check}[args.command](args)
+    except Need as need:
+        print(json.dumps({"need": need.reads}, ensure_ascii=False))
+        return 3
+    except Stop as stop:
+        print(stop, file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

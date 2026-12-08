@@ -2,10 +2,11 @@
 
 Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
 
-This version has two skills:
+This version has three skills:
 
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
+- `/sdlc:implement` works one Ready ticket to an open pull request, in its own worktree.
 
 ## What it reads and writes
 
@@ -13,14 +14,16 @@ This version has two skills:
 |---|---|
 | Reads from Notion | Your epics and tickets databases, and the epic page |
 | Reads from GitHub | Pull requests and branch names, only in the repos your config lists |
-| Writes to Notion | Sync: a ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page. Ticket: one new page in your tickets database |
-| Writes to GitHub | Nothing |
-| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder. Deleted when the run ends |
+| Writes to Notion | Sync: a ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page. Ticket: one new page in your tickets database. Implement: the ticket's `Status`, `Branch` and `PR`, and, only with your yes, an amended brief with a dated line under `## Changes` |
+| Writes to GitHub | Implement only: pushes the ticket's branch `epic-<n>/<key>` and opens one pull request. Sync and ticket write nothing |
+| Writes in the repo | Implement only: a worktree under `.worktrees/` (or the config's `worktrees`) on the ticket's branch |
+| Runs on your machine | Implement only: the check commands the ticket's `Accepted when` names, in the worktree |
+| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder; deleted when the run ends. For implement, each started ticket's brief, commit and check results in `implement/TKT-n.json` there, until you delete it |
 | Never | Merges, deploys, runs a runbook step, deletes or archives, or changes an epic's properties |
 
-The rules that decide each change are code (`scripts/sync_plan.py` and `scripts/ticket.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
+The rules that decide each change are code (`scripts/sync_plan.py`, `scripts/ticket.py` and `scripts/implement.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
 
-The hook runs after Notion queries, page fetches, page updates and page creation (and any other tool whose name ends the same way). Unless a sync or ticket run is open in that session it does nothing. It saves only replies about the two databases in your config.
+The hook runs after Notion queries, page fetches, page updates and page creation (and any other tool whose name ends the same way). Unless a run of one of the skills is open in that session it does nothing. It saves only replies about the two databases in your config.
 
 It runs only when you type it.
 
@@ -52,6 +55,7 @@ Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the re
 - `notion.epics`, `notion.tickets`: the `collection://` URL of each database. Ask Claude to fetch the database in Notion and give you that URL.
 - `notion.epicsView`, `notion.ticketsView`: the link to one view of each database (in Notion, open the view's menu and copy its link). Use a view with **no filter**. A ticket a view hides is still found through the epic's `Tickets` relation, at the cost of one extra read each; an epic a view hides is not found.
 - `repos`: every repository an epic may touch, each with its default branch.
+- `worktrees` (optional): the folder `/sdlc:implement` makes worktrees in, inside the repository. Default `.worktrees`. It must be ignored by git.
 
 Without a valid config the skill stops.
 
@@ -63,6 +67,8 @@ Without a valid config the skill stops.
 
 /sdlc:ticket Retry loop never backs off            unlinked, for the weekly review
 /sdlc:ticket Retry loop never backs off EPIC-3     linked to EPIC-3
+
+/sdlc:implement TKT-12                             run it in the ticket's repository
 ```
 
 ## What sync decides
@@ -94,12 +100,26 @@ One page in the tickets database: the line as `Ticket`, `Status` Backlog, `Type`
 - Text that looks like a token, key or password is refused before anything is sent.
 - After creating the page it reads it back and reports anything that did not land. It never creates a second page in the same run.
 
+## What implement does
+
+It starts only when the ticket is `Ready`, its `Type` is `Task`, its `Owner` is `Agent`, every ticket it `Depends on` is `Done`, it has an epic that is not closed and a valid `Key` no other ticket in the epic has, and its `Repo` is the repository the session is in. The branch `epic-<n>/<key>` must not exist yet, here or on GitHub.
+
+1. **Start.** Makes the worktree from the default branch on GitHub, keeps the brief as read and the time, and sets the ticket to `In progress` with its `Branch`.
+2. **Work.** Claude reads the brief, the spec and plan it names, and works in the worktree. New work found along the way is filed with `/sdlc:ticket`. If the ticket itself is wrong, Claude stops and proposes to amend it, split it or send it back to refine; it amends only on your yes, and logs the change on the ticket.
+3. **Verify.** The script runs the checks that `Accepted when` names, at a clean commit, and records each exit code.
+4. **Finish.** Only if those checks passed at the current commit: pushes the branch and opens the pull request. Its description starts with the brief as read, and when it was read; then any changes to the ticket, the acceptance as first read if it changed, what was done, each check with its output, the plugin version, and the lines `Epic: EPIC-n`, `Ticket: TKT-n`, `Task: <key>`. With `Hold until` filled, the pull request is a draft titled `HOLD until <step>: <title>` and the ticket becomes `Held`; otherwise `In review`, with the `PR` link.
+
+Each Notion write is read back. If the session ends midway, running `/sdlc:implement TKT-n` again on the same machine picks up the worktree. It never opens a second pull request for the same branch, and it never merges.
+
 ## Limits
 
 - Sync reads the whole tickets view, 100 rows at a time, so a run costs more as the database grows.
 - If a run is interrupted, its saved replies stay in the plugin's data folder until a later sync clears them (at once in the same session, after a day otherwise).
 - After installing or updating the plugin, restart Claude Code so the hook is loaded.
 - It reads through saved views because Notion's other query modes share a small workspace-wide allowance on many plans.
+- Implement works in one repository per session; a ticket in another repository is refused with its name.
+- Implement resumes only on the machine that started the ticket.
+- The check commands run with your permissions, as written in the ticket. Read `Accepted when` before running implement on a ticket someone else wrote.
 - `Held` relies on draft pull requests, which GitHub does not offer on every plan for private repositories.
 
 ## Tests
