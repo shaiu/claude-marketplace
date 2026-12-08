@@ -42,6 +42,11 @@ TICKET_REF = re.compile(r"^TKT-(\d+)$", re.IGNORECASE)
 CONTRACT = ("Problem", "Wanted outcome", "Constraints", "What already exists", "Open questions")
 SPEC_HEADINGS = ("What is built", "Out of scope", "How each part is checked", "Risks")
 PLAN_HEADINGS = ("Files", "Order", "Risks", "Proof", "Coverage", "Why each ticket merges alone")
+# The brief goes script -> JSON -> Claude -> Notion; a \u00a0 in it came back as a real
+# non-breaking space (EPIC-8). Escapes do not survive that copy, so none go in.
+ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|N\{|[nrtbf0])")
+ESCAPE_HELP = ("Escape sequences such as \\u00a0 or \\n do not survive the copy into Notion: "
+               "name the character in words (\"a non-breaking space\") instead")
 TASK_FIELDS = ("goal", "accepted_when", "out_of_scope", "start_from", "merging")
 RUNBOOK_FIELDS = ("goal", "steps", "check")
 # a line a command wrote, such as "Refined by /sdlc:refine on 2026-12-08." or a dated log line;
@@ -174,7 +179,9 @@ def begin(args):
                    % (", ".join(TICKET_FIELDS), config["notion"]["ticketsView"]),
     }
     if args.phase == "read":
-        read = [views["epics"], views["tickets"]]
+        # name the page fetch up front, so the gate does not exit 3 once on every run
+        read = [views["epics"], views["tickets"],
+                "Then fetch the page of EPIC-%d: its URL is in the epics view's result." % number]
     elif args.phase == "epic":
         read = ["Fetch the epic page: %s" % state["url"]]
     else:
@@ -368,6 +375,8 @@ def validate(proposal, state, config):
         elif any(FILE_LIKE.fullmatch(word.strip(".,;:!?()'\"")) for word in title.split()):
             problems.append("%s: the title names a file; Notion turns file names in a title into "
                             "links. Name the thing instead" % name)
+        elif ESCAPE.search(title):
+            problems.append("%s: %s" % (name, ESCAPE_HELP))
         elif kind == "Task" and len(title) > LONGEST_TITLE:
             problems.append("%s: the title is %d characters; agent tasks get at most %d"
                             % (name, len(title), LONGEST_TITLE))
@@ -379,6 +388,10 @@ def validate(proposal, state, config):
         empty = [f for f in fields if not texts[f]]
         if empty:
             problems.append("%s: empty %s" % (name, ", ".join(empty)))
+        escaped = [f for f in fields if ESCAPE.search(texts[f])]
+        if escaped:
+            problems.append("%s: %s has an escape sequence. %s"
+                            % (name, ", ".join(escaped), ESCAPE_HELP))
         depends = given.get("depends_on") or []
         if not isinstance(depends, list):
             problems.append("%s: depends_on must be a list of keys or TKT-n" % name)
@@ -768,15 +781,20 @@ def create(args):
     save_state(args.data, state)
     if not pages:
         return {"epic": "EPIC-%d" % number, "create": None,
-                "already": sorted(found), "next": "plan.py link"}
+                "already": sorted(found), "next": before_link(state)}
     return {
         "epic": "EPIC-%d" % number,
         "create": {"parent": {"type": "data_source_id",
                               "data_source_id": config["notion"]["tickets"][len("collection://"):]},
                    "pages": pages, "allow_async": False},
         "already": sorted(found),
-        "next": "Re-read the tickets view, then plan.py link",
+        "next": before_link(state),
     }
+
+
+def before_link(state):
+    return ("Re-read the tickets view and fetch the epic page: %s, then plan.py link"
+            % state["url"])
 
 
 def wanted_links(state, found, by_number):
@@ -839,7 +857,10 @@ def link(args):
     save_state(args.data, state)
     log = None if logged(state, epic_page[1]) else {"url": state["url"], "line": line}
     return {"epic": "EPIC-%d" % number, "updates": updates, "log": log,
-            "next": "Re-read the tickets view, fetch the pages it asks for, then plan.py check"}
+            "next": "After these writes, re-read the tickets view and fetch these pages: %s, "
+                    "then plan.py check" % ", ".join(
+                        [found[t["key"].lower()][0]["url"].split("?")[0] for t in state["proposal"]]
+                        + [state["url"]])}
 
 
 def logged(state, content):

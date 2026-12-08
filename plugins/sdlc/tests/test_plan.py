@@ -213,8 +213,9 @@ class PlanHarness(ImplementHarness):
 class Gate(PlanHarness):
     def test_reads_the_views_then_the_epic_page(self):
         begun = self.ok(self.plan("begin", "EPIC-3", "--phase", "read"))
-        self.assertEqual(len(begun["read"]), 2)
+        self.assertEqual(len(begun["read"]), 3)
         self.assertIn("Owner", begun["read"][1])
+        self.assertIn("Then fetch the page of EPIC-3", begun["read"][2])
         self.assertEqual(len(self.needs(self.plan("gate"))), 1)
         self.views()
         self.assertEqual(self.needs(self.plan("gate")), ["Fetch the epic page: %s" % EPIC])
@@ -321,6 +322,12 @@ class Propose(PlanHarness):
 
     def test_a_file_name_in_a_title(self):
         self.refused("the title names a file", self.changed(0, title="Add greet.py"))
+
+    def test_an_escape_sequence_in_a_brief(self):
+        # EPIC-8: a \u00a0 in Accepted when reached Notion as a real non-breaking space
+        self.refused("accepted_when has an escape sequence",
+                     self.changed(0, accepted_when="'a\\u00a0b' gives 'a-b'"))
+        self.refused("Escape sequences", self.changed(0, title="Fold \\u00e9"))
 
     def test_a_long_task_title(self):
         self.refused("the title is 31 characters", self.changed(0, title="x" * 31))
@@ -450,6 +457,12 @@ class Tickets(PlanHarness):
         self.query("tickets", [])
         self.stops(self.plan("create"), "approve` and `plan.py pr` first")
 
+    def test_create_names_the_epic_page_link_will_need(self):
+        self.opened()
+        self.ok(self.plan("begin", "EPIC-3", "--phase", "create"))
+        self.query("tickets", [])
+        self.assertIn("fetch the epic page: %s" % EPIC, self.ok(self.plan("create"))["next"])
+
     def test_create_prints_every_ticket_with_its_brief(self):
         pages = self.created()
         self.assertEqual(sorted(pages), sorted(KEYS))
@@ -536,6 +549,10 @@ class Tickets(PlanHarness):
         self.assertEqual(self.needs(self.plan("link")), ["Fetch the epic page: %s" % EPIC])
         self.epic_page()
         linked = self.ok(self.plan("link"))
+        # check needs every ticket page and the epic page: say so now, not after an exit 3
+        for n in (41, 42, 43, 44):
+            self.assertIn(page(n), linked["next"])
+        self.assertIn(EPIC, linked["next"])
         updates = {u["ticket"]: u["set"] for u in linked["updates"]}
         self.assertEqual(updates, {
             "TKT-42": {"Depends on": [page(41)]},

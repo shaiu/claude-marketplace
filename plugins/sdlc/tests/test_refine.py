@@ -205,6 +205,7 @@ class EpicRead(RefineHarness):
     def test_begin_asks_for_the_epics_view_then_the_page(self):
         begun = self.ok(self.refine("begin", "EPIC-3", "--phase", "read"))
         self.assertIn(CONFIG["notion"]["epicsView"], " ".join(begun["read"]))
+        self.assertIn("Then fetch the page of EPIC-3", begun["read"][-1])
         self.epics_view()
         self.assertIn(EPIC, self.needs(self.refine("gather")))
 
@@ -297,6 +298,15 @@ class EpicDraft(RefineHarness):
         result = self.drafted(sections=sections)
         self.stops(result, "src/missing.py")
         self.assertNotIn("importer", result.stderr)
+
+    def test_a_line_saying_a_path_is_absent_passes(self):
+        # EPIC-8: "No `tests/` folder on main" was refused as a made-up path
+        sections = dict(EPIC_SECTIONS, **{"What already exists": {
+            "text": "- No `tests/` folder on main yet.\n- `src/importer.py` has a retry loop.\n"
+                    "- `docs/gone.md` describes it.", "inferred": "n"}})
+        result = self.drafted(sections=sections)
+        self.stops(result, "docs/gone.md")
+        self.assertNotIn("tests/", result.stderr)
 
     def test_a_secret_stops(self):
         sections = dict(EPIC_SECTIONS, Problem={"text": "token ghp_" + "a" * 30, "inferred": "n"})

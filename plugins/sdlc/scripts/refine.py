@@ -374,8 +374,13 @@ def begin(args):
     replies.begin(args.data, args.session, config, "refine",
                   {"kind": kind, "number": number, "phase": args.phase})
     if args.phase == "read":
-        read = ([view_read(config, "epics")] if kind == "epic"
-                else [view_read(config, "tickets"), view_read(config, "epics")])
+        # name the page fetch up front, so gather does not exit 3 once on every run
+        read = ([view_read(config, "epics"),
+                 "Then fetch the page of EPIC-%d: its URL is in the epics view's result." % number]
+                if kind == "epic" else
+                [view_read(config, "tickets"), view_read(config, "epics"),
+                 "Then fetch the page of TKT-%d (its URL is in the tickets view's result) and "
+                 "the page of its epic (in the ticket's Epic field)." % number])
     elif kind == "epic":
         read = ["Fetch the epic page: %s" % state["url"]]
     else:
@@ -556,9 +561,15 @@ def draft(args):
     return (draft_epic if kind == "epic" else draft_ticket)(args, saved, number, asked)
 
 
+# a line saying a path is absent ("No `tests/` folder yet") names it on purpose
+ABSENT = re.compile(r"\b(no|not|none|missing|absent|without|lacks?|yet)\b|n't\b", re.IGNORECASE)
+
+
 def missing_paths(text, root):
     missing = []
-    for token in re.findall(r"`([^`]+)`", re.sub(r"</?code>", "`", text)):
+    lines = re.sub(r"</?code>", "`", text).splitlines()
+    present = "\n".join(l for l in lines if not ABSENT.search(re.sub(r"`[^`]*`", "", l)))
+    for token in re.findall(r"`([^`]+)`", present):
         if (" " in token or "://" in token or "/" not in token
                 or any(c in token for c in "()*<>{}$[]")):
             continue
