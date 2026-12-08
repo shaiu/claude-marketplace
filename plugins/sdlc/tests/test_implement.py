@@ -50,6 +50,13 @@ if world.get("fail"):
     sys.stderr.write("HTTP 502\n"); sys.exit(1)
 if args[:2] == ["pr", "list"]:
     print(json.dumps(world.get("open", []))); sys.exit(0)
+if args[0] == "api":
+    # repos/<owner>/<repo>/contents/<path>?ref=<branch>
+    found = args[1].split("/", 4)
+    path, ref = found[4].split("?ref=")
+    if "%s/%s:%s:%s" % (found[1], found[2], ref, path) in world.get("files", []):
+        sys.exit(0)
+    sys.stderr.write("HTTP 404: Not Found\n"); sys.exit(1)
 if args[:2] == ["pr", "create"]:
     with open(os.environ["FAKE_GH_CALLS"] + ".body", "w") as out:
         out.write(open(option("--body-file")).read())
@@ -82,6 +89,7 @@ class ImplementHarness(Harness):
         (seed / ".gitignore").write_text(".worktrees/\n")
         (seed / "epics" / "EPIC-3").mkdir(parents=True)
         (seed / "epics" / "EPIC-3" / "spec.md").write_text("spec\n")
+        (seed / "epics" / "EPIC-3" / "plan.md").write_text("plan\n")
         git("add", "-A", cwd=seed)
         git("commit", "-q", "-m", "seed", cwd=seed)
         git("push", "-q", str(self.origin), "main", cwd=seed)
@@ -160,6 +168,9 @@ class ImplementHarness(Harness):
         self.fetch(self.row(Status=status, Branch=BRANCH), **fetched)
         return self.implement("finish", stdin="Added a backoff to the retry loop.")
 
+    def gh_calls_made(self):
+        return bool(self.calls_file.read_text().strip())
+
     def gh_calls(self):
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
 
@@ -186,7 +197,7 @@ class Start(ImplementHarness):
         self.assertIn("Back off between retries.", start["brief"])
         self.assertEqual(start["read_first"], [
             {"path": "epics/EPIC-3/spec.md", "exists": True},
-            {"path": "epics/EPIC-3/plan.md", "exists": False}])
+            {"path": "epics/EPIC-3/plan.md", "exists": True}])
         self.assertIsNone(start["hold"])
         self.assertFalse(start["resumed"])
 
@@ -203,7 +214,42 @@ class Start(ImplementHarness):
         start = self.started(brief=brief)
         self.assertEqual(start["read_first"], [
             {"path": "epics/EPIC-3/spec.md", "exists": True},
-            {"path": "epics/EPIC-3/plan.md", "exists": False}])
+            {"path": "epics/EPIC-3/plan.md", "exists": True}])
+
+    def test_refuses_while_the_plan_is_not_merged(self):
+        brief = BRIEF.replace("epics/EPIC-3/plan.md", "epics/EPIC-3/later.md")
+        self.refused("Read first is not merged yet: epics/EPIC-3/later.md on main", brief=brief)
+        self.assertFalse(self.gh_calls_made())
+
+    def test_a_plan_only_in_the_worktree_is_not_enough(self):
+        # merged means on origin's default branch, not just somewhere in this checkout
+        (self.repo / "epics" / "EPIC-3" / "later.md").write_text("local only\n")
+        brief = BRIEF.replace("epics/EPIC-3/plan.md", "epics/EPIC-3/later.md")
+        self.refused("later.md on main", brief=brief)
+
+    def test_read_first_in_another_repository_is_checked_on_github(self):
+        brief = BRIEF.replace("- `epics/EPIC-3/plan.md`", "- `epics/EPIC-3/plan.md` in `owner/tools`")
+        self.world = {"files": ["owner/tools:develop:epics/EPIC-3/plan.md"]}
+        self.save_world()
+        start = self.started(brief=brief)
+        self.assertEqual(start["read_first"][1],
+                         {"path": "epics/EPIC-3/plan.md", "repo": "owner/tools", "exists": True})
+        self.assertIn(["api", "repos/owner/tools/contents/epics/EPIC-3/plan.md?ref=develop",
+                       "--silent"], self.gh_calls())
+
+    def test_read_first_missing_in_another_repository_refuses(self):
+        brief = BRIEF.replace("- `epics/EPIC-3/plan.md`", "- `epics/EPIC-3/plan.md` in `owner/tools`")
+        self.refused("epics/EPIC-3/plan.md on develop of owner/tools", brief=brief)
+
+    def test_read_first_in_an_unlisted_repository_refuses(self):
+        brief = BRIEF.replace("- `epics/EPIC-3/plan.md`", "- `epics/EPIC-3/plan.md` in `else/where`")
+        self.refused("else/where, which is not in .claude/sdlc.json", brief=brief)
+
+    def test_hold_and_title_as_notion_escapes_them(self):
+        row = self.row(**{"Hold until": "TKT-27 done: Set GREETING\\_LANG", "Ticket": "Retry \\_backoff"})
+        start = self.started(row)
+        self.assertEqual(start["hold"], "TKT-27 done: Set GREETING_LANG")
+        self.assertEqual(start["title"], "Retry _backoff")
 
     def test_refuses_a_ticket_that_is_not_ready(self):
         self.refused("is Refined, not Ready", self.row(Status="Refined"))

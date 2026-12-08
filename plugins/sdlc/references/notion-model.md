@@ -34,6 +34,8 @@ A fuller workflow also uses `Order` and `Acceptance`. No skill reads them yet; `
 
 `/sdlc:implement` works from the ticket's page body, because a worker may see nothing else. It uses these headings, in this order: `Goal`, `Epic done when`, `Accepted when` (the full check, including which tests prove it), `Out of scope`, `Start from`, `Merging`, `Read first` (the spec and plan paths, in backticks). It checks that each `Read first` path exists, and compares `Accepted when` at the start and at the end. Changes agreed during the work are logged under `Changes`.
 
+`/sdlc:plan` writes these briefs. A runbook step it creates has `Goal`, `Steps`, `Check`, `Epic done when` and `Read first`, and its `Owner` is the config's `runbookOwner`. A task that waits for one gets `Hold until` set to `TKT-n done: <step>`.
+
 ## Statuses
 
 | Status | Meaning |

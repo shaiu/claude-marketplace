@@ -1,5 +1,5 @@
 {
-  "description": "While /sdlc:sync, /sdlc:ticket or /sdlc:implement runs, saves Notion's replies about your two databases so the scripts can read them themselves.",
+  "description": "While /sdlc:sync, /sdlc:ticket, /sdlc:implement or /sdlc:plan runs, saves Notion's replies about your two databases so the scripts can read them themselves.",
   "hooks": {
     "PostToolUse": [
       {

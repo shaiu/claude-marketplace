@@ -7,6 +7,7 @@
     "ticketsView": "https://app.notion.com/p/<tickets-database-id>?v=<view-id>"
   },
   "worktrees": ".worktrees",
+  "runbookOwner": "<the Owner value of the person who runs runbook steps>",
   "repos": [
     { "name": "<owner>/<repo>", "defaultBranch": "main" }
   ]
