@@ -75,6 +75,8 @@ Write the tickets with your file tool (not the shell) to the `proposal_file` the
 ]}
 ```
 
+If the gate printed `"risk": true`, give every Task `"risk": "Normal"` or `"risk": "High"`, and every `High` a one-line `"risk_reason"` (at most 200 characters). Runbook steps get neither. If it printed `"risk": false`, leave both out. `High` is right for a security boundary, concurrency, money or data loss, never for size: a large but clear task is `Normal`.
+
 Then run `plan.py propose $ARGUMENTS <data>`.
 
 Keys are short and branch-safe; `depends_on` lists keys, or `TKT-n` for a ticket the epic already has. The script writes `Epic done when` and `Read first` into each brief itself. On exit 2, fix what it names (in the files or the proposal) and propose again.
