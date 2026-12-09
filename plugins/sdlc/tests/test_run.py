@@ -84,7 +84,7 @@ class RunHarness(ImplementHarness):
         path = self.data / "claims" / (SESSION + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)
         claims = json.loads(path.read_text()) if path.is_file() else {}
-        claims[agent_id] = "%s--TKT-%d" % (SESSION, n)
+        claims[agent_id] = {"folder": "%s--TKT-%d" % (SESSION, n), "ceiling": 150000}
         path.write_text(json.dumps(claims))
 
     def next(self):
@@ -273,6 +273,19 @@ class Next(RunHarness):
         self.assertEqual(state["tickets"]["TKT-1"]["state"], "waiting")  # nothing was dispatched
         same = self.ok(self.run_py("next", "EPIC-3", "--session", SESSION, session=False))
         self.assertEqual(self.kinds(same["actions"]), [("dispatch", "TKT-1")])
+
+    def test_a_claim_in_the_old_string_shape_still_finds_its_agent(self):
+        self.planned([row(1)])
+        self.next()
+        self.dispatched(1)
+        path = self.data / "claims" / (SESSION + ".json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"agent-one": "%s--TKT-1" % SESSION}))
+        self.report(1, "STOP", stop="Wrong; amend; amend.")
+        self.next()
+        self.answer(1, "amend")
+        actions = self.next()
+        self.assertEqual((actions[0]["do"], actions[0]["agent_id"]), ("send", "agent-one"))
 
     def test_an_answer_needs_an_asked_ticket(self):
         self.planned([row(1)])

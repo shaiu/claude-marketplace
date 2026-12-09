@@ -134,7 +134,8 @@ The fix keeps every existing folder name and adds sibling folders:
 ```
 runs/<session>/                 a main-session run, exactly as today (sync, plan, /sdlc:implement, run.py)
 runs/<session>--TKT-n/          one subagent ticket's run: its run.json and saved replies
-claims/<session>.json           {agent_id: "<session>--TKT-n"}; written by the claim hook
+claims/<session>.json           {agent_id: {"folder": "<session>--TKT-n", "ceiling": N}}; written by the claim hook
+                                (an older file holds the folder name alone as the value)
 implement/TKT-n.json            the ticket's state, as today
 implement/TKT-n.review.md       the reviewer's findings
 implement/TKT-n.report.json     the implementer's last report (section 6)
@@ -167,9 +168,12 @@ implement/TKT-n.report.json     the implementer's last report (section 6)
   `<dirname(transcript_path)>/<session_id>/subagents/agent-<agent_id>.jsonl` (probe). The hook reads the
   last `assistant` line's `usage` and sums `input_tokens + cache_read_input_tokens +
   cache_creation_input_tokens`. It reads from the end of the file, not the whole file.
-- At or above `contextCeiling` (config, default 150000), it prints a PostToolUse
+- At or above the ceiling, it prints a PostToolUse
   `hookSpecificOutput.additionalContext`: "sdlc: context ceiling reached (N tokens). Commit your work,
   run `implement.py end`, write your report with RESULT: RESUME, and stop."
+- The ceiling is `contextCeiling` of the repository's config (default 150000). The claim hook records
+  it in the claim, read from the main checkout's `.claude/sdlc.json` through the payload's `cwd`:
+  `implement.py end` deletes the run folder before the coding starts, but the claim stays.
 - The conductor then starts a fresh subagent on the same ticket. `implement.py start` already resumes
   from the worktree (`resumed: true`).
 - For scale: the probe's minimal plugin agent started at about 44K tokens.

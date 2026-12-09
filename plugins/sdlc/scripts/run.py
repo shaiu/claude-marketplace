@@ -127,7 +127,7 @@ def dispatch(session, name, ticket, phase, now, reviews):
 def claimed_agent(claims, session, name):
     """The newest subagent that claimed this ticket's run, or None."""
     wanted = "%s--%s" % (session, name)
-    found = [agent for agent, folder in claims.items() if folder == wanted]
+    found = [agent for agent, value in claims.items() if replies.claim_folder_name(value) == wanted]
     return found[-1] if found else None
 
 

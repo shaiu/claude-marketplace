@@ -4,7 +4,7 @@
 Run as a PreToolUse hook on Bash. A subagent's hook payload carries the parent's session_id, so the
 replies hook cannot tell two implementers apart by session. When a subagent (the payload has an
 agent_id) runs implement.py with --session <session_id>--TKT-n, this records agent_id -> that run's
-folder name in <data>/claims/<session_id>.json. replies.py then saves that agent's replies there.
+folder name, and the context ceiling of the repository's config, in <data>/claims/<session_id>.json. replies.py then saves that agent's replies there.
 """
 
 from __future__ import annotations
@@ -12,9 +12,30 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
+from pathlib import Path
 
 import replies
+from sync_plan import CONFIG_PATH
+
+
+def context_ceiling(cwd):
+    """"contextCeiling" of the repository's config, or None. The config is the main checkout's, also
+    when the agent stands in one of its worktrees (the same file `implement.py begin` reads)."""
+    if not isinstance(cwd, str) or not cwd:
+        return None
+    try:
+        done = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+                               "--git-common-dir"], capture_output=True, encoding="utf-8", timeout=5)
+        if done.returncode != 0:
+            return None
+        config = json.loads((Path(done.stdout.strip()).parent / CONFIG_PATH).read_text(encoding="utf-8"))
+        value = config.get("contextCeiling")
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+    ok = isinstance(value, int) and not isinstance(value, bool) and value >= 50000
+    return value if ok else None
 
 
 def claim(payload, data):
@@ -28,7 +49,7 @@ def claim(payload, data):
                       % re.escape(session), command, re.DOTALL)
     if not found:
         return None
-    replies.save_claim(data, session, agent, found.group(1))
+    replies.save_claim(data, session, agent, found.group(1), context_ceiling(payload.get("cwd")))
     return found.group(1)
 
 

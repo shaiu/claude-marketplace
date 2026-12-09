@@ -16,7 +16,7 @@ from pathlib import Path
 
 import replies
 
-DEFAULT_CEILING = 150000
+DEFAULT_CEILING = replies.DEFAULT_CEILING
 TAIL = 256 * 1024
 NOTE = ("sdlc: context ceiling reached (%d tokens). Commit your work, run implement.py end, "
         "write your report with RESULT: RESUME, and stop.")
@@ -55,6 +55,7 @@ def context_size(transcript):
 
 
 def _ceiling(folder):
+    """The ceiling of an older claim, which kept none: the run's config, if the run is still open."""
     try:
         config = json.loads((folder / "run.json").read_text(encoding="utf-8")).get("config")
         value = config.get("contextCeiling", DEFAULT_CEILING)
@@ -75,7 +76,11 @@ def check(payload, data):
         return None
     transcript = Path(payload["transcript_path"]).parent / session / "subagents" / ("agent-%s.jsonl" % agent)
     tokens = context_size(transcript)
-    if tokens is None or tokens < _ceiling(folder):
+    if tokens is None:
+        return None
+    # the claim holds the ceiling: `implement.py end` deletes the run folder long before the work ends
+    limit = replies.claimed_ceiling(data, session, agent)
+    if tokens < (_ceiling(folder) if limit is None else limit):
         return None
     return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": NOTE % tokens}}
 

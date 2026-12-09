@@ -40,7 +40,7 @@ class CeilingTest(Harness):
 
     def claim(self, config):
         replies.begin(str(self.data), FOLDER, config, "implement")
-        replies.save_claim(str(self.data), SESSION, AGENT, FOLDER)
+        replies.save_claim(str(self.data), SESSION, AGENT, FOLDER, config.get("contextCeiling"))
 
     def payload(self, parent, **changes):
         payload = {"session_id": SESSION, "transcript_path": str(parent), "tool_name": "Bash",
@@ -73,6 +73,31 @@ class CeilingTest(Harness):
         parent = self.transcript(line(1000, 60000))
         result = self.check(parent, dict(CONFIG, contextCeiling=60000))
         self.assertIn("61000 tokens", result["hookSpecificOutput"]["additionalContext"])
+
+    def test_uses_config_ceiling_after_the_run_folder_is_gone(self):
+        # `implement.py end` deletes runs/<session>--TKT-n before any coding; the claim stays
+        parent = self.transcript(line(1000, 60000))
+        self.claim(dict(CONFIG, contextCeiling=60000))
+        replies.end(str(self.data), FOLDER)
+        self.assertFalse((self.data / "runs" / FOLDER).exists())
+        result = ceiling.check(self.payload(parent), str(self.data))
+        self.assertIn("61000 tokens", result["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(ceiling.check(self.payload(self.transcript(line(1000, 58999))), str(self.data)))
+
+    def test_ceiling_comes_from_the_claim_alone(self):
+        parent = self.transcript(line(1000, 60000))
+        replies.save_claim(str(self.data), SESSION, AGENT, FOLDER, 60000)  # no run folder at all
+        self.assertIsNotNone(ceiling.check(self.payload(parent), str(self.data)))
+
+    def test_an_older_claim_without_a_ceiling_uses_the_run_config_or_the_default(self):
+        parent = self.transcript(line(1000, 60000))
+        replies.begin(str(self.data), FOLDER, dict(CONFIG, contextCeiling=60000), "implement")
+        path = self.data / "claims" / (SESSION + ".json")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({AGENT: FOLDER}))  # the old shape: the folder name alone
+        self.assertIsNotNone(ceiling.check(self.payload(parent), str(self.data)))
+        replies.end(str(self.data), FOLDER)
+        self.assertIsNone(ceiling.check(self.payload(parent), str(self.data)))  # default 150000
 
     def test_ignores_other_agents(self):
         parent = self.transcript(line(0, 900000))
