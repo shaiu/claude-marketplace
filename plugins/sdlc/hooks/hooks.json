@@ -1,5 +1,5 @@
 {
-  "description": "While /sdlc:sync, /sdlc:ticket, /sdlc:implement, /sdlc:refine or /sdlc:plan runs, saves Notion's replies about your two databases so the scripts can read them themselves; a subagent's replies go to the ticket run it claimed when it ran implement.py. While /sdlc:refine waits for your yes to a change, records whether your reply names its code.",
+  "description": "While /sdlc:sync, /sdlc:ticket, /sdlc:implement, /sdlc:refine or /sdlc:plan runs, saves Notion's replies about your two databases so the scripts can read them themselves; a subagent's replies go to the ticket run it claimed when it ran implement.py; an implementer subagent is told to stop and hand over once its context reaches the ceiling. While /sdlc:refine waits for your yes to a change, records whether your reply names its code.",
   "hooks": {
     "PreToolUse": [
       {
@@ -14,6 +14,12 @@
         "matcher": "^mcp__.*(query-data-sources|fetch|update-page|create-pages)$",
         "hooks": [
           { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/replies.py\"", "timeout": 20 }
+        ]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/ceiling.py\"", "timeout": 10 }
         ]
       }
     ],
