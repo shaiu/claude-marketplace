@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s plugins/sdlc/tests
 """
 
 import json
+import os
 import subprocess
 import sys
 import unittest
@@ -175,7 +176,41 @@ class ImplementHarness(Harness):
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
 
 
+GIT_PROBE = r'''#!/usr/bin/env python3
+import fcntl, os, sys
+args = sys.argv[1:]
+if "fetch" in args or ("worktree" in args and "add" in args):
+    try:
+        fd = os.open(os.environ["PROBE_FOLDER"], os.O_RDONLY)
+    except OSError:
+        seen = "no folder"
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen = "free"
+        except BlockingIOError:
+            seen = "locked"
+    with open(os.environ["PROBE_LOG"], "a") as log:
+        log.write("%s %s\n" % ("fetch" if "fetch" in args else "worktree add", seen))
+os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"]] + args)
+'''
+
+
 class Start(ImplementHarness):
+    def test_the_fetch_and_the_worktree_are_made_under_a_lock(self):
+        # parallel starts share one checkout; two fetches at once can fail on the ref lock
+        probe_dir = self.root / "probe"
+        probe_dir.mkdir()
+        (probe_dir / "git").write_text(GIT_PROBE)
+        (probe_dir / "git").chmod(0o755)
+        log = self.root / "probe.log"
+        real = subprocess.run(["which", "git"], capture_output=True, encoding="utf-8",
+                              timeout=TIMEOUT).stdout.strip()
+        self.env = dict(self.env, PATH="%s%s%s" % (probe_dir, os.pathsep, self.env["PATH"]),
+                        REAL_GIT=real, PROBE_LOG=str(log), PROBE_FOLDER=str(self.data / "implement"))
+        self.started()
+        self.assertEqual(log.read_text().splitlines(), ["fetch locked", "worktree add locked"])
+
     def test_reads_views_then_the_ticket_page(self):
         begun = self.ok(self.implement("begin", "TKT-12", "--phase", "start"))
         self.assertEqual(len(begun["read"]), 3)

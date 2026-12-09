@@ -8,6 +8,7 @@ A subagent's replies go to the ticket run it claimed (claim.py), never to the se
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -130,23 +131,31 @@ def _claims(path):
     return claims if isinstance(claims, dict) else {}
 
 
-def save_claim(data, session, agent_id, folder_name):
-    import fcntl  # only the hook needs it
+@contextlib.contextmanager
+def exclusive(folder):
+    """Hold an exclusive lock on the folder (made, 0o700, if missing) while the block runs, so
+    parallel processes take turns."""
+    import fcntl  # not needed by every importer
 
-    run_folder(data, folder_name)
-    path = claims_path(data, session)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # hooks of parallel subagents run at once: without the lock one claim could undo another
-    lock = os.open(str(path.parent), os.O_RDONLY)
+    Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = os.open(str(folder), os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
+def save_claim(data, session, agent_id, folder_name):
+    run_folder(data, folder_name)
+    path = claims_path(data, session)
+    # hooks of parallel subagents run at once: without the lock one claim could undo another
+    with exclusive(path.parent):
         claims = _claims(path)
         claims[str(agent_id)] = folder_name
         temp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
         _save(temp, claims)
         os.replace(str(temp), str(path))
-    finally:
-        os.close(lock)
 
 
 def claimed_folder(data, session, agent_id):

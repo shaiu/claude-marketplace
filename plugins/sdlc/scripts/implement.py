@@ -377,20 +377,23 @@ def start(args):
             raise Stop("The branch %s already exists on GitHub. Someone may have started %s; "
                        "ask the user." % (branch, name))
         tracking = "refs/remotes/origin/" + default
-        git(root, "fetch", "-q", "origin", "+refs/heads/%s:%s" % (default, tracking))
-        missing = unmerged_reading(brief, root, repo, default, config)
-        if missing:
-            raise Stop("%s's Read first is not merged yet: %s. If it is the spec or plan of "
-                       "EPIC-%d, its pull request must be merged before this ticket starts."
-                       % (name, "; ".join(missing), epic))
-        git(root, "worktree", "add", "-q", "--no-track", "-b", branch, str(worktree), tracking)
-        state = {
-            "number": number, "url": url, "title": plain(properties.get("Ticket")),
-            "epic": epic, "key": key, "repo": repo, "default": default, "branch": branch,
-            "worktree": str(worktree), "base": git(worktree, "rev-parse", "HEAD"),
-            "brief": brief, "first_brief": brief, "read_at": now(), "amendments": [],
-        }
-        save_state(args.data, state)
+        # Parallel starts (/sdlc:run) share this checkout. Two fetches at once can fail on the
+        # ref lock, so the fetch and the worktree are made one start at a time.
+        with replies.exclusive(state_path(args.data, number).parent):
+            git(root, "fetch", "-q", "origin", "+refs/heads/%s:%s" % (default, tracking))
+            missing = unmerged_reading(brief, root, repo, default, config)
+            if missing:
+                raise Stop("%s's Read first is not merged yet: %s. If it is the spec or plan of "
+                           "EPIC-%d, its pull request must be merged before this ticket starts."
+                           % (name, "; ".join(missing), epic))
+            git(root, "worktree", "add", "-q", "--no-track", "-b", branch, str(worktree), tracking)
+            state = {
+                "number": number, "url": url, "title": plain(properties.get("Ticket")),
+                "epic": epic, "key": key, "repo": repo, "default": default, "branch": branch,
+                "worktree": str(worktree), "base": git(worktree, "rev-parse", "HEAD"),
+                "brief": brief, "first_brief": brief, "read_at": now(), "amendments": [],
+            }
+            save_state(args.data, state)
         resumed = False
 
     update = None
