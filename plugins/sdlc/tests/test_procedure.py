@@ -10,6 +10,7 @@ from pathlib import Path
 PLUGIN = Path(__file__).resolve().parent.parent
 SKILL = PLUGIN / "skills" / "implement" / "SKILL.md"
 PROCEDURE = PLUGIN / "references" / "implement-procedure.md"
+RUN_SKILL = PLUGIN / "skills" / "run" / "SKILL.md"
 
 HEADINGS = ["## 1. Start", "## 2. Read before coding", "## 3. Work", "## 4. Verify",
             "## 5. Finish", "## 6. Report", "## 7. When you run as a subagent"]
@@ -32,6 +33,15 @@ class Procedure(unittest.TestCase):
                      "TO FILE:", "REVIEW", "RESUME", "implement.py report", "TKT-n.review.md",
                      "must-fix", "ceiling"):
             self.assertIn(word, text)
+
+    def test_run_skill_is_user_only(self):
+        text = RUN_SKILL.read_text(encoding="utf-8")
+        frontmatter = text.split("---")[1]
+        self.assertIn("disable-model-invocation: true", frontmatter)
+        for word in ("run_in_background", "SendMessage", "run.py dispatched", "send-failed",
+                     "sdlc:sdlc-reviewer", "TO FILE", "/sdlc:ticket"):
+            self.assertIn(word, text)
+        self.assertNotIn("effort:", text)
 
 
 if __name__ == "__main__":

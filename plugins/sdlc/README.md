@@ -2,13 +2,14 @@
 
 Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
 
-This version has five skills:
+This version has six skills:
 
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
 - `/sdlc:implement` works one Ready ticket to an open pull request, in its own worktree.
 - `/sdlc:refine` refines an epic page, or completes a Backlog ticket's brief and moves it to Refined.
 - `/sdlc:plan` plans one refined epic: the spec and plan as one pull request, then the tickets in Notion.
+- `/sdlc:run` runs an epic's Ready tickets in parallel, each in a background subagent, to open pull requests.
 
 ## What it reads and writes
 
@@ -20,7 +21,7 @@ This version has five skills:
 | Writes to GitHub | Implement: pushes the ticket's branch `epic-<n>/<key>` and opens one pull request. Plan: pushes `epic-<n>/plan` and opens one pull request with `epics/EPIC-n/spec.md` and `plan.md`. Sync, ticket and refine write nothing |
 | Writes in the repo | Implement: a worktree under `.worktrees/` (or the config's `worktrees`) on the ticket's branch. Plan: a worktree `epic-<n>-plan` there on `epic-<n>/plan`, and the proposed tickets in `epic-<n>-tickets.json` beside it |
 | Runs on your machine | Implement only: the check commands the ticket's `Accepted when` names, in the worktree |
-| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder; deleted when the run ends. For implement, each started ticket's brief, commit and check results in `implement/TKT-n.json` there, and for plan, each planned epic's progress in `plan/EPIC-n.json`, until you delete them |
+| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder; deleted when the run ends. For implement, each started ticket's brief, commit and check results in `implement/TKT-n.json` there, for plan, each planned epic's progress in `plan/EPIC-n.json`, and for run, each epic's run state in `run/EPIC-n.json` and each subagent's report in `implement/TKT-n.report.json`, until you delete them |
 | Never | Merges, deploys, runs a runbook step, or deletes or archives. Only refine changes an epic property (`Done when`), and only after your typed yes |
 
 The rules that decide each change are code (`scripts/sync_plan.py`, `scripts/ticket.py`, `scripts/implement.py`, `scripts/refine.py` and `scripts/plan.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
@@ -59,6 +60,9 @@ Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the re
 - `repos`: every repository an epic may touch, each with its default branch.
 - `worktrees` (optional): the folder `/sdlc:implement` makes worktrees in, inside the repository. Default `.worktrees`. It must be ignored by git.
 - `runbookOwner` (optional): the `Owner` value `/sdlc:plan` gives runbook steps, the steps only a person runs. Needed only when a plan has one.
+- `risk` (optional, default `false`): turn on Risk for `/sdlc:run`. Add the `Risk` and `Risk reason` properties to the tickets database first.
+- `maxParallel` (optional, default `3`, from 1 to 10): how many implementers `/sdlc:run` runs at once.
+- `contextCeiling` (optional, default `150000`, at least `50000`): the context size, in tokens, at which an implementer stops, reports `RESUME` and hands over to a fresh one.
 
 Without a valid config the skill stops.
 
@@ -77,6 +81,8 @@ Without a valid config the skill stops.
 /sdlc:refine TKT-12                                complete a Backlog ticket's brief
 
 /sdlc:plan EPIC-3                                  run it where the spec and plan belong
+
+/sdlc:run EPIC-3                                   run the epic's Ready tickets in this repository
 ```
 
 ## What sync decides
@@ -140,6 +146,25 @@ It plans only a refined epic: one whose page has the headings `Problem`, `Wanted
 
 Tickets cannot start until the plan's pull request is merged: implement refuses while a `Read first` file is missing from the default branch.
 
+## What run does
+
+`/sdlc:run EPIC-n` runs the epic's tickets that are `Ready`, `Task`, owned by `Agent` and in this repository, plus `In progress` ones this machine has a state file for (an interrupted run). `scripts/run.py` decides every step; Claude only runs its commands, launches what it says and shows you what it says to show.
+
+1. **Plan.** Claude reads the two views and the epic page (the only Notion reads of the run). The script chooses the tickets and gives each a Risk, an agent and a model, and saves `run/EPIC-n.json` in the plugin's data folder.
+2. **Loop.** Each ticket gets a background subagent, at most `maxParallel` at a time, so a finished one frees a slot and a question for you can arrive while the others work. The three agents:
+   - `sdlc-implementer` (Sonnet) works a Normal ticket with the implement procedure and finishes it.
+   - `sdlc-implementer-high` (Opus) works a High ticket, and asks for a review before it finishes.
+   - `sdlc-reviewer` (Opus) reviews a High ticket's diff against its brief and writes ranked findings to a file. The implementer then gets one round to fix every `must-fix`.
+3. **Reports are files.** Each subagent ends with `implement.py report`, which saves its result (`DONE`, `REVIEW`, `STOP`, `RESUME` or `REFUSED`) to a file the script reads. The conductor never reads a diff, a brief, a report or a review, so its context stays small.
+4. **Questions.** If a ticket is wrong, its subagent stops and the conductor shows you its proposal word for word. You answer `amend`, `split`, `send-back` or `stop`. Nothing is amended without your answer.
+5. **Report.** A table of each ticket's result, pull request, agent and model, and a `/sdlc:ticket` command for each thing the subagents noticed but did not do. The subagents cannot file tickets, so those are for you to run.
+
+**Risk.** It is `Normal` or `High`; a ticket without one counts as `Normal`. It decides the agent and model, and whether a review runs. It is read only when `risk` is `true` in `.claude/sdlc.json`; otherwise every ticket is `Normal`.
+
+**Cost.** Each running subagent has its own context and its own model calls, so a run of several tickets costs several times one `/sdlc:implement`, and a High ticket costs more (Opus, plus a review and a fix round). Lower `maxParallel` to spread the cost over time, not to reduce it.
+
+A ticket that is resumed (its subagent hit the context ceiling) is resumed at most twice. After that it is reported as stopped. Nothing is repaired automatically.
+
 ## Limits
 
 - Sync reads the whole tickets view, 100 rows at a time, so a run costs more as the database grows.
@@ -147,7 +172,7 @@ Tickets cannot start until the plan's pull request is merged: implement refuses 
 - After installing or updating the plugin, restart Claude Code so the hook is loaded.
 - It reads through saved views because Notion's other query modes share a small workspace-wide allowance on many plans.
 - Implement works in one repository per session; a ticket in another repository is refused with its name.
-- Implement resumes only on the machine that started the ticket.
+- Implement resumes only on the machine that started the ticket, and so does run.
 - The check commands run with your permissions, as written in the ticket. Read `Accepted when` before running implement on a ticket someone else wrote.
 - `Held` relies on draft pull requests, which GitHub does not offer on every plan for private repositories.
 
