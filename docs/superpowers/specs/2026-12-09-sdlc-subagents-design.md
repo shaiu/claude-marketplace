@@ -86,8 +86,9 @@ You ──/sdlc:run EPIC-n──▶ CONDUCTOR (your session; run.py decides, Cla
 - New Tickets fields: `Risk` (select: `Normal`, `High`) and `Risk reason` (text).
   `references/notion-model.md` documents them. **They are optional**: they are not added to
   `NEEDED["tickets"]`, so `sync`, `ticket`, `refine` and `plan` keep working on a database without them.
-  If the fields are missing, `plan.py` proposes no Risk and writes none, and `run.py` treats every ticket
-  as `Normal` and says once: "Add Risk and Risk reason to the tickets database to use High."
+  They are switched on with `"risk": true` in `.claude/sdlc.json`. When it is off, `plan.py` proposes no
+  Risk and writes none, and `run.py` treats every ticket as `Normal` and says once: "Add Risk and Risk
+  reason to the tickets database, and set \"risk\": true in .claude/sdlc.json, to use High."
 - `/sdlc:plan` proposes a Risk for each Task in its proposal. `plan.py` refuses `High` without a
   reason. The user approves the Risk with the rest of the plan, the same as today.
 - A ticket with no Risk (made before this change, or by `/sdlc:ticket`) counts as `Normal`. `run.py`
@@ -124,119 +125,126 @@ You ──/sdlc:run EPIC-n──▶ CONDUCTOR (your session; run.py decides, Cla
 
 ### 4. Reply store: route by subagent
 
-The run id **is** the conductor's `${CLAUDE_SESSION_ID}` (the skill body substitutes it). The layout is:
+The problem: `replies.begin()` deletes and recreates `runs/<session>`. The probe confirmed that a
+subagent's hook payload carries the **parent's** `session_id`, so two implementers would wipe each
+other's saved Notion replies.
+
+The fix keeps every existing folder name and adds sibling folders:
 
 ```
-runs/<session>/run.json            the conductor's run (run.py's own Notion reads, as today)
-runs/<session>/agents.json         agent_id → TKT-n claims; survives every ticket begin/end
-runs/<session>/tickets/<TKT-n>/    one ticket's run.json and saved replies
-runs/<session>/tickets/<TKT-n>/review.md   the reviewer's findings (section 6)
+runs/<session>/                 a main-session run, exactly as today (sync, plan, /sdlc:implement, run.py)
+runs/<session>--TKT-n/          one subagent ticket's run: its run.json and saved replies
+claims/<session>.json           {agent_id: "<session>--TKT-n"}; written by the claim hook
+implement/TKT-n.json            the ticket's state, as today
+implement/TKT-n.review.md       the reviewer's findings
+implement/TKT-n.report.json     the implementer's last report (section 6)
 ```
 
-`replies.begin()` and `end()` for a ticket touch only that ticket's folder. Only the conductor's
-`run.py begin` clears `runs/<session>`.
-
-The problem: `replies.begin()` deletes and recreates `runs/<session>`. Two subagents that share the
-parent's `session_id` would wipe each other's saved Notion replies.
-
-The fix:
-- Inside a conductor run, every ticket has its own folder: `runs/<run-id>/<TKT-n>/`. The scripts take
-  `--session <run-id> --ticket TKT-n`. The folder of a single-ticket `/sdlc:implement` is unchanged.
-- **Claiming:** a new PreToolUse hook on `Bash` sees `implement.py begin TKT-n` with an `agent_id` in the
-  payload. It records `agent_id → TKT-n` in `runs/<run-id>/agents.json`.
-- **Saving:** `replies.capture()` looks up the payload's `agent_id`. If it has a claim, the reply is
-  saved to that ticket's folder. With no `agent_id` (the main session), it behaves as today.
-- Large replies: `replies._reply()` accepts a saved `tool-results` file only under the transcript's own
-  folder. A subagent's transcript may sit in a sub-folder of the session's folder. The rule becomes:
-  under the **session's** folder (the parent of any `subagents/` part of `transcript_path`). Live test 6
-  confirms where a subagent's large results land before this is coded.
-- An `agent_id` with no claim is ignored. A missing reply makes the script ask for the read again,
-  which is safe. A mis-routed reply would be unsafe.
-- Concurrent writes to `agents.json` use write-temp-then-rename.
+- The conductor puts `<session>--TKT-n` in the dispatch prompt. The implementer passes it as
+  `--session`. `run_folder()` already accepts the name, because it allows letters, digits and `-`.
+  `${CLAUDE_SESSION_ID}` is **not** substituted in an agent body (probe), so the agent never uses it.
+- **Claiming:** a new PreToolUse hook on `Bash` (`scripts/claim.py`). When the payload has an
+  `agent_id` and the command runs `implement.py` with `--session <payload session_id>--TKT-n`, it
+  records `agent_id → <session>--TKT-n` in `claims/<session>.json`. The write goes to a temp file and
+  is renamed into place. The probe confirmed that `agent_id` is in PreToolUse and PostToolUse payloads,
+  and that it stays the same after `SendMessage`.
+- **Saving:** `replies.capture()` looks up the payload's `agent_id` in the claims. If there is a claim,
+  it saves to that folder. With no `agent_id` (the main session), it behaves as today. An `agent_id`
+  with no claim saves nothing. A missing reply makes the script ask for the read again, which is safe.
+  A mis-routed reply would be unsafe.
+- `replies.begin()` for `<session>` deletes only `<session>`, the same as today. Sibling folders older
+  than 24 hours are cleaned up as today, and so are claims files older than 24 hours.
+- Large replies: the probe showed that a subagent's `transcript_path` is the parent's transcript.
+  A subagent's large results are saved under `<project>/<session>/tool-results/`. The existing
+  containment rule (the transcript's parent folder) already accepts them, so **no change is needed**.
 
 ### 5. Context ceiling
 
-- The PostToolUse hook gains a check for implementer subagents (`agent_type` starts with
-  `sdlc-implementer`). It reads the latest assistant `usage` in the subagent's transcript and sums
-  `input + cache_read + cache_creation`.
-- Above `contextCeiling` (config, default 150000), the hook returns `additionalContext`: "Context
-  ceiling reached. Commit your work, run `implement.py end`, and return RESUME with what is left."
+- `scripts/ceiling.py`: a second PostToolUse hook, matcher `.*`. It exits at once unless `agent_type`
+  starts with `sdlc:sdlc-implementer`. Agent types are namespaced by the plugin (probe:
+  `probe:probe-agent`).
+- The subagent's own transcript is
+  `<dirname(transcript_path)>/<session_id>/subagents/agent-<agent_id>.jsonl` (probe). The hook reads the
+  last `assistant` line's `usage` and sums `input_tokens + cache_read_input_tokens +
+  cache_creation_input_tokens`. It reads from the end of the file, not the whole file.
+- At or above `contextCeiling` (config, default 150000), it prints a PostToolUse
+  `hookSpecificOutput.additionalContext`: "sdlc: context ceiling reached (N tokens). Commit your work,
+  run `implement.py end`, write your report with RESULT: RESUME, and stop."
 - The conductor then starts a fresh subagent on the same ticket. `implement.py start` already resumes
   from the worktree (`resumed: true`).
-- The model never measures anything itself.
+- For scale: the probe's minimal plugin agent started at about 44K tokens.
 
 ### 6. The conductor (`/sdlc:run`, `run.py`)
 
 `skills/run/SKILL.md`, with `disable-model-invocation: true`, so only a typed command starts it.
+`run.py` decides every step. Claude runs its commands, dispatches what it says, and shows the user what
+it says to show.
 
-1. `run.py begin EPIC-n` → the Notion reads it lists → `run.py plan`. `run.py` selects tickets that are
-   Ready, of Type Task, owned by Agent and in this repo. It returns, for each ticket:
-   `{ticket, risk, risk_reason, agent, model}`. It also returns the run id and `maxParallel`
-   (config, default 3).
-2. Claude dispatches up to `maxParallel` subagents **in the background** (`run_in_background: true`).
-   Each prompt holds only the ticket id and the run id. The skill is an event loop: each completion
-   notification → `run.py record` → `run.py next` says what to do (dispatch a waiting ticket, relay a
-   STOP, start a review, resume, or finish). Foreground dispatch is not used, because it returns only
-   when every agent is done, so no slot could refill and no STOP could be handled while others run.
-3. Each subagent returns one report, in this exact form:
-   ```
-   RESULT: DONE | REVIEW | STOP | RESUME | REFUSED
-   TICKET: TKT-n   STATUS: <new status>   PR: <url or none>
-   CHECKS: <command> → <exit>  (one per line, from verify)
-   NOTES: <the script's notes, word for word>
-   TO FILE: <one line per new piece of work, or none>
-   STOP: <problem; proposal amend|split|send-back; recommendation>   (STOP only)
-   ```
-4. The conductor records each report with `run.py record TKT-n` (the report goes in on stdin, and
-   `run.py` parses it). The script owns the run's state, not Claude's memory.
-5. **Review for High:** the high implementer returns `RESULT: REVIEW` after `verify` passes and before
-   `finish`. The conductor dispatches `sdlc-reviewer`, which writes its findings to the ticket's
-   `review.md` and returns only a count by severity. The findings text never passes through the
-   conductor. The conductor tells the same implementer, with `SendMessage`, to read `review.md`. The
-   implementer gets one fix round: it fixes every finding marked `must-fix`, verifies again, finishes,
-   and lists any finding it did not fix in the PR summary. If `SendMessage` fails, a fresh high
-   implementer starts with "phase: review-fix, findings in review.md" and resumes from the worktree.
-6. **Drift (STOP):** the conductor shows the proposal to the user. Other tickets keep running. On the
-   user's yes to an amend, `SendMessage` goes to the same subagent. Split and send back end the ticket.
-   If `SendMessage` fails, the conductor falls back to a fresh subagent, which resumes from the
-   worktree.
-7. **RESUME:** a fresh subagent on the same ticket, at most twice per ticket. After that, STOP and
-   report. `implement.py start` already resumes from the worktree. If the worktree is missing, or has
-   uncommitted changes the state file does not explain, `start` refuses, and the ticket is reported as
-   stopped. Nothing is repaired automatically.
-   `run.py plan` also includes `In progress` tickets that have a local state file (left by an
-   interrupted run), marked `resume`.
-8. End: `run.py summary` prints a table of each ticket with its result, PR and model, plus every
-   "to file" line for the user to file with `/sdlc:ticket`.
+1. **Plan.** `run.py begin EPIC-n` → the Notion reads it lists (both views, all properties) →
+   `run.py plan EPIC-n`. It selects tickets of this epic that are `Ready`, `Task`, owned by `Agent` and
+   in this repository. It also selects `In progress` tickets that have a local state file (an
+   interrupted run), marked `resume`. It gives each one a Risk and an agent, saves the run state in
+   `run/EPIC-n.json`, and ends the Notion run. Later steps read only local files.
+2. **Loop.** `run.py next EPIC-n` prints a list of actions. Claude does them, and calls `next` again
+   whenever a subagent finishes (background completion notification) or the user answers:
+   - `dispatch`: the agent name, model and exact prompt (ticket id, `--session` name, phase). Claude
+     launches it in the **background**. Then `run.py dispatched EPIC-n TKT-n`.
+   - `send`: the ticket's agent and the exact message for `SendMessage`. `run.py` finds the agent id
+     in the claims file, so Claude never types it.
+   - `review`: dispatch `sdlc-reviewer` for a High ticket (prompt given).
+   - `ask`: show a STOP proposal to the user, word for word. The user's answer is recorded with
+     `run.py answer EPIC-n TKT-n amend|split|send-back|stop`.
+   - `wait`: subagents are still running; do nothing until a notification.
+   - `done`: run `run.py summary EPIC-n` and report it.
+   At most `maxParallel` (config, default 3) implementers run at once. Foreground dispatch is not used:
+   it returns only when every agent is done, so no slot could refill and no STOP could reach the user
+   while other tickets run.
+3. **Reports go to a file, not through the conductor.** The implementer's last step is
+   `implement.py report <run>`, with `RESULT` and, when relevant, `STOP` and `TO FILE` lines on stdin.
+   The script adds the status, PR, check results and notes from the ticket's state, and saves
+   `implement/TKT-n.report.json`. The subagent's final reply is one line. `run.py next` reads the
+   report files. Results: `DONE`, `REVIEW`, `STOP`, `RESUME`, `REFUSED`.
+4. **Review for High.** The high implementer reports `REVIEW` after `verify` passes and before
+   `finish`. `next` → `review`: `sdlc-reviewer` writes `implement/TKT-n.review.md` (findings ranked
+   `must-fix`, `should-fix`, `note`) and replies with counts only. `next` → `send`: the implementer
+   reads `review.md` and gets one fix round. It fixes every `must-fix`, verifies again, finishes, and
+   lists every finding it did not fix in the PR summary. If `SendMessage` fails, `next` dispatches a
+   fresh high implementer with phase `review-fix`, and it resumes from the worktree.
+5. **Drift (STOP).** `next` → `ask`. Other tickets keep running. On `amend`: `send` the user's yes to
+   the same agent, which amends and carries on. On `split` or `send-back`: the ticket ends as stopped.
+   If `SendMessage` fails: a fresh implementer with phase `amend-approved`.
+6. **RESUME.** A fresh implementer on the same ticket, at most twice per ticket. After that, the
+   ticket ends as stopped. If the worktree is missing, or has uncommitted changes the state does not
+   explain, `implement.py start` refuses, and the ticket is reported as stopped. Nothing is repaired
+   automatically.
+7. **End.** `run.py summary EPIC-n`: a table of each ticket with its result, PR, agent and model, plus
+   every `TO FILE` line, for the user to file with `/sdlc:ticket`.
 
 ### 7. What does not change
 
 `implement.py` and its gates, `verify` (a check must fail at the start commit), `finish`, and the Notion
 writes. Every Notion write is still printed by a script and checked with `implement.py check`.
 
-## Live tests before building on an assumption
+## Live tests (run 2026-12-09 with a throwaway probe plugin, headless, Sonnet)
 
-Use a throwaway ticket in a scratch epic, the same way as earlier live runs.
+| Question | Answer |
+|---|---|
+| `session_id` in a subagent's hook payload | The parent's. |
+| `agent_id` / `agent_type` | Present in PreToolUse and PostToolUse. Type is namespaced: `probe:probe-agent`. Same `agent_id` after `SendMessage`. |
+| `${CLAUDE_SESSION_ID}` in an agent body | **Not** substituted. `${CLAUDE_PLUGIN_DATA}` and `${CLAUDE_PLUGIN_ROOT}` are. |
+| Env in hooks | `CLAUDE_PLUGIN_DATA` is set. `CLAUDE_SESSION_ID` is not. |
+| `transcript_path` in a subagent's payload | The parent's transcript. The subagent's own is `<dir>/<session>/subagents/agent-<agent_id>.jsonl`, with `usage` on each assistant line. |
+| `SendMessage` to a finished subagent | Works. It continued with its context. |
+| ToolSearch inside a subagent | Works. The Notion tool prefix depends on the connection (`mcp__claude_ai_Notion__*` here), so tools are found by name suffix, as the skills already do. |
+| Large results from a subagent | Saved under `<project>/<session>/tool-results/`, inside the existing containment rule. |
 
-1. Inside a plugin subagent, the hook payload: is `session_id` the parent's, and is `agent_id` present
-   in both PreToolUse and PostToolUse?
-2. Is `${CLAUDE_SESSION_ID}` substituted in an agent body? (The design does not need it. The answer
-   only decides whether the conductor's run id can be simplified.)
-3. Is `transcript_path` in a subagent's hook payload the subagent's own transcript, and is its `usage`
-   current?
-4. Does `SendMessage` continue a background subagent that returned `STOP`, with its context, and does
-   its `agent_id` in hook payloads stay the same afterwards? (If it changes, the claim is made again on
-   the amend phase's `implement.py begin`, which the design already does.)
-5. Does a deferred Notion tool load through ToolSearch inside a subagent?
-6. Where does a subagent's large Notion reply get saved (the `tool-results` path), relative to its
-   `transcript_path`?
-
-If test 1 or 3 fails, stop and redesign that part before building on it.
+Still to confirm in the first real run: a real Notion view reply from a subagent is saved by the hook
+into the claimed folder.
 
 ## Left to the builder
 
-- Exact names and output shapes of the new `run.py` subcommands, following the `implement.py` pattern
-  (exit codes 0, 2 and 3; JSON output).
+- Output shapes of the `run.py` subcommands, following the `implement.py` pattern (exit codes 0, 2
+  and 3; JSON output).
 - How `plan.py` gets Risk into its proposal file and validation.
 - Test layout, following `tests/test_*.py`.
 - README section for `/sdlc:run`.
@@ -251,6 +259,8 @@ If test 1 or 3 fails, stop and redesign that part before building on it.
 - `/sdlc:ticket` cannot run from a subagent, so new work is listed for the user to file.
 - Risk and Risk reason are optional fields. Without them, everything runs as Normal.
 - Subagents run in the background, and the conductor is an event loop driven by `run.py next`.
+- Risk is switched on with `"risk": true` in `.claude/sdlc.json`, which says the database has the two
+  fields. It is off by default. This avoids guessing from Notion's reply whether a field exists.
 - The reviewer writes findings to a file. The implementer fixes only `must-fix` findings and lists the
   rest in the PR.
 - A broken or dirty worktree on resume stops the ticket, with no automatic repair.
