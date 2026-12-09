@@ -345,6 +345,88 @@ class Next(RunHarness):
         self.assertEqual(self.kinds(self.next()), [("review", "TKT-1")])
         self.assertEqual(self.next(), [{"do": "wait"}])
 
+    def test_a_stale_review_is_ignored_when_dispatched_is_never_called(self):
+        self.review_file(1)  # left by an earlier run
+        self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
+        self.claim("high-agent", 1)
+        self.local_state(1)
+        self.next()
+        self.report(1, "REVIEW")
+        self.assertEqual(self.kinds(self.next()), [("review", "TKT-1")])  # and no send
+        self.assertEqual(self.next(), [{"do": "wait"}])
+        path = self.review_file(1)
+        sent = self.next()
+        self.assertEqual(self.kinds(sent), [("send", "TKT-1")])
+        self.assertIn(str(path), sent[0]["message"])
+
+    def test_dispatched_may_stamp_a_reviewing_ticket_again(self):
+        self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
+        self.next()
+        self.local_state(1)
+        self.report(1, "REVIEW")
+        self.next()
+        self.dispatched(1)
+        self.assertEqual(self.next(), [{"do": "wait"}])
+
+    def test_send_failed_review_fix_dispatches_a_fresh_high_implementer(self):
+        self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
+        self.next()
+        self.claim("high-agent", 1)
+        self.local_state(1)
+        self.report(1, "REVIEW")
+        self.next()
+        self.review_file(1)
+        self.assertEqual(self.kinds(self.next()), [("send", "TKT-1")])
+        self.ok(self.run_py("send-failed", "EPIC-3", "TKT-1", session=False))
+        actions = self.next()
+        self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
+        self.assertIn("Phase: review-fix.", actions[0]["prompt"])
+        self.assertEqual(actions[0]["agent"], HIGH)
+        self.assertEqual(self.next(), [{"do": "wait"}])
+
+    def test_send_failed_amend_dispatches_amend_approved(self):
+        self.planned([row(1)])
+        self.next()
+        self.claim("agent-one", 1)
+        self.report(1, "STOP", stop="Wrong; amend; amend.")
+        self.next()
+        self.answer(1, "amend")
+        self.assertEqual(self.kinds(self.next()), [("send", "TKT-1")])
+        self.ok(self.run_py("send-failed", "EPIC-3", "TKT-1", session=False))
+        actions = self.next()
+        self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
+        self.assertIn("Phase: amend-approved.", actions[0]["prompt"])
+
+    def test_send_failed_needs_a_send(self):
+        self.planned([row(1)])
+        self.next()
+        self.stops(self.run_py("send-failed", "EPIC-3", "TKT-1", session=False), "no message")
+
+    def test_parallel_updates_are_all_kept(self):
+        self.planned([row(n) for n in range(1, 13)], max_parallel=10)
+        self.next()
+        for n in range(1, 7):
+            self.report(n, "STOP", stop="t%d; amend; amend." % n)
+        self.next()
+        path = self.data / "run" / "EPIC-3.json"
+        before = json.loads(path.read_text())["tickets"]
+        calls = [("answer", "TKT-%d" % n, "amend") for n in range(1, 7)] \
+            + [("dispatched", "TKT-%d" % n) for n in range(7, 11)]
+        processes = [subprocess.Popen(
+            [sys.executable, str(RUN), command, "EPIC-3", *rest, "--data", str(self.data)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", cwd=str(self.repo),
+            env=self.env) for command, *rest in calls]
+        for process, call in zip(processes, calls):
+            out, err = process.communicate()
+            self.assertEqual(process.returncode, 0, (call, err))
+        after = json.loads(path.read_text())["tickets"]
+        for n in range(1, 7):
+            self.assertEqual(after["TKT-%d" % n]["answer"], "amend")
+        for n in range(7, 11):
+            name = "TKT-%d" % n
+            self.assertGreater(after[name]["dispatched_at"], before[name]["dispatched_at"])
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
     def test_refused_keeps_its_message_for_the_summary(self):
         self.planned([row(1)])
         self.next()

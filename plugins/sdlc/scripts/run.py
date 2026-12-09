@@ -4,7 +4,8 @@
     run.py begin EPIC-n    open a run; prints the Notion reads to make (both views, then the epic)
     run.py plan EPIC-n     choose the tickets, give each a Risk, agent and model; save run/EPIC-n.json
     run.py next EPIC-n     the actions to do now: dispatch, send, review, ask, wait or done
-    run.py dispatched EPIC-n TKT-n   a dispatch was made: record when
+    run.py dispatched EPIC-n TKT-n   a dispatch was made: stamp the time again (next stamps it too)
+    run.py send-failed EPIC-n TKT-n  a SendMessage failed: next starts a fresh subagent instead
     run.py answer EPIC-n TKT-n amend|split|send-back|stop   the user's answer to an ask
     run.py summary EPIC-n  what to tell the user at the end
     run.py end             close the Notion run (plan already does)
@@ -19,7 +20,9 @@ Exit codes: 0 ok, 2 stop (message on stderr), 3 Notion must first be read as {"n
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import fcntl
 import json
 import os
 import sys
@@ -60,7 +63,23 @@ def load_run(data, epic):
 def save_run(data, state):
     path = run_path(data, state["epic"])
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    replies._save(path, state)
+    # a reader never sees half a file: write beside it, then swap
+    temp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+    replies._save(temp, state)
+    os.replace(str(temp), str(path))
+
+
+@contextlib.contextmanager
+def locked(data):
+    """Held around load -> change -> save, so parallel calls cannot undo one another."""
+    folder = run_path(data, 1).parent
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = os.open(str(folder), os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
 
 
 def new_state(epic, session, plan, max_parallel, risk_off, risk_missing, seen):
@@ -72,7 +91,7 @@ def new_state(epic, session, plan, max_parallel, risk_off, risk_missing, seen):
             "number": replies._number(t["ticket"]), "risk": t["risk"], "agent": t["agent"],
             "model": t["model"], "state": "waiting", "phase": "resume" if t["resume"] else "start",
             "resumes": 0, "reviewed": False, "last_report_at": seen.get(t["ticket"], 0),
-            "dispatched_at": None, "last_review_at": 0, "answer": None, "result": None,
+            "dispatched_at": None, "last_review_at": 0, "answer": None, "sent": None, "claim_lost": False, "result": None,
             "pr": None, "stop": None, "to_file": []} for t in plan},
     }
 
@@ -84,8 +103,9 @@ def prompt_for(session, name, phase):
             "end with implement.py report." % (name, session, name, phase))
 
 
-def dispatch(session, name, ticket, phase):
+def dispatch(session, name, ticket, phase, now):
     ticket["state"], ticket["phase"] = "running", phase
+    ticket["dispatched_at"], ticket["sent"], ticket["claim_lost"] = now, None, False
     return {"do": "dispatch", "ticket": name, "agent": ticket["agent"], "model": ticket["model"],
             "prompt": prompt_for(session, name, phase)}
 
@@ -101,9 +121,9 @@ def stopped(ticket, why):
     ticket["state"], ticket["result"], ticket["stop"] = "stopped", "STOPPED", why
 
 
-def consume(name, ticket, report, actions):
+def consume(name, ticket, report, actions, now):
     """Act on a report that has not been acted on."""
-    ticket["last_report_at"] = report["at"]
+    ticket["last_report_at"], ticket["sent"] = report["at"], None
     ticket["pr"] = report.get("pr") or ticket["pr"]
     for line in report.get("to_file") or []:
         if line not in ticket["to_file"]:
@@ -118,7 +138,7 @@ def consume(name, ticket, report, actions):
             stopped(ticket, "The implementer asked for a second review; there is one fix round.")
         else:
             local = report["local"]
-            ticket["state"], ticket["reviewed"] = "reviewing", True
+            ticket["state"], ticket["reviewed"], ticket["dispatched_at"] = "reviewing", True, now
             actions.append({"do": "review", "ticket": name, "prompt": (
                 "Review ticket %s. Worktree: %s. Start commit: %s. State file: %s. "
                 "Follow your instructions." % (name, local["worktree"], local["base"],
@@ -136,20 +156,23 @@ def consume(name, ticket, report, actions):
         stopped(ticket, report.get("stop") or "The implementer refused.")
 
 
-def send_or_dispatch(session, name, ticket, claims, message, phase, actions):
-    """Tell the ticket's own subagent; if no subagent claimed the ticket, start a fresh one."""
-    agent_id = claimed_agent(claims, session, name)
+def send_or_dispatch(session, name, ticket, claims, message, phase, actions, now):
+    """Tell the ticket's own subagent; if no subagent claimed the ticket (or a send to it failed),
+    start a fresh one."""
+    agent_id = None if ticket["claim_lost"] else claimed_agent(claims, session, name)
     if agent_id:
-        ticket["state"] = "running"
+        ticket["state"], ticket["sent"], ticket["dispatched_at"] = "running", phase, now
         actions.append({"do": "send", "ticket": name, "agent_id": agent_id, "message": message})
     else:
-        actions.append(dispatch(session, name, ticket, phase))
+        actions.append(dispatch(session, name, ticket, phase, now))
 
 
-def next_actions(state, reports, reviews, claims, session):
+def next_actions(state, reports, reviews, claims, session, now=None):
     """(actions, new state). `reports` is {ticket: report file, plus "local": {worktree, base,
     state_file} from the ticket's state}; `reviews` is {ticket: {"path", "at"}}; `claims` is the
-    claims file. Nothing is read or written here."""
+    claims file. Every dispatch, send and review is stamped `now` (default: the clock), so a review
+    file older than it is never taken for the answer. Nothing is read or written here."""
+    now = time.time_ns() if now is None else now
     state = copy.deepcopy(state)
     tickets = state["tickets"]
     names = sorted(tickets, key=lambda name: tickets[name]["number"])
@@ -158,7 +181,7 @@ def next_actions(state, reports, reviews, claims, session):
         ticket = tickets[name]
         report = reports.get(name)
         if ticket["state"] not in FINISHED and report and report["at"] > ticket["last_report_at"]:
-            consume(name, ticket, report, actions)
+            consume(name, ticket, report, actions, now)
 
         review = reviews.get(name)
         if ticket["state"] == "reviewing" and review \
@@ -167,7 +190,7 @@ def next_actions(state, reports, reviews, claims, session):
             send_or_dispatch(session, name, ticket, claims, (
                 "Read %s; fix every must-fix finding, verify again, and finish. List every "
                 "finding you did not fix in the pull request summary. Then end with "
-                "implement.py report." % review["path"]), "review-fix", actions)
+                "implement.py report." % review["path"]), "review-fix", actions, now)
 
         if ticket["state"] == "asked" and ticket["answer"]:
             answer, ticket["answer"] = ticket["answer"], None
@@ -175,14 +198,14 @@ def next_actions(state, reports, reviews, claims, session):
                 send_or_dispatch(session, name, ticket, claims, (
                     "The user approved the amend you proposed. Make it as the amend step says, "
                     "then carry on from where you stopped and end with implement.py report."),
-                    "amend-approved", actions)
+                    "amend-approved", actions, now)
             else:
                 stopped(ticket, "%s (answered: %s)" % (ticket["stop"], answer))
 
     running = sum(t["state"] == "running" for t in tickets.values())
     for name in names:
         if tickets[name]["state"] == "waiting" and running < state["max_parallel"]:
-            actions.append(dispatch(session, name, tickets[name], tickets[name]["phase"]))
+            actions.append(dispatch(session, name, tickets[name], tickets[name]["phase"], now))
             running += 1
 
     if not actions:
@@ -313,11 +336,23 @@ def next_step(args):
 def dispatched(args):
     state = load_run(args.data, epic_number(args.epic))
     name, ticket = known(state, args.ticket)
-    if ticket["state"] != "running":
+    if ticket["state"] not in ("running", "reviewing"):
         raise Stop("%s is %s, not dispatched by `run.py next`." % (name, ticket["state"]))
     ticket["dispatched_at"] = time.time_ns()
     save_run(args.data, state)
     return {"dispatched": name}
+
+
+def send_failed(args):
+    state = load_run(args.data, epic_number(args.epic))
+    name, ticket = known(state, args.ticket)
+    if not ticket["sent"]:
+        raise Stop("%s has no message waiting to be sent, so none can have failed." % name)
+    # the claim is no use: the next `next` starts a fresh subagent for the phase the message was for
+    ticket["state"], ticket["phase"], ticket["claim_lost"] = "waiting", ticket["sent"], True
+    ticket["sent"] = None
+    save_run(args.data, state)
+    return {"send_failed": name, "phase": ticket["phase"]}
 
 
 def answer(args):
@@ -350,12 +385,12 @@ def summary(args):
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="run.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("begin", "plan", "next", "dispatched", "answer", "summary", "end"):
+    for name in ("begin", "plan", "next", "dispatched", "send-failed", "answer", "summary", "end"):
         command = commands.add_parser(name)
         command.add_argument("--data", required=True)
         if name != "end":
             command.add_argument("epic")
-        if name in ("dispatched", "answer"):
+        if name in ("dispatched", "send-failed", "answer"):
             command.add_argument("ticket")
         if name == "answer":
             command.add_argument("choice", choices=CHOICES)
@@ -373,8 +408,14 @@ def main(argv):
             replies.end(args.data, args.session)
             result = {"ended": True}
         else:
-            result = {"begin": begin, "plan": plan, "next": next_step, "dispatched": dispatched,
-                      "answer": answer, "summary": summary}[args.command](args)
+            command = {"begin": begin, "plan": plan, "next": next_step, "dispatched": dispatched,
+                       "send-failed": send_failed, "answer": answer,
+                       "summary": summary}[args.command]
+            if args.command in ("plan", "next", "dispatched", "send-failed", "answer"):
+                with locked(args.data):  # each of these loads, changes and saves the run's state
+                    result = command(args)
+            else:
+                result = command(args)
     except Need as need:
         print(json.dumps({"need": need.reads}, ensure_ascii=False))
         return 3
