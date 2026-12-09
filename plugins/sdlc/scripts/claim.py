@@ -23,8 +23,9 @@ def claim(payload, data):
     if not agent or not isinstance(session, str):
         return None
     command = str((payload.get("tool_input") or {}).get("command", ""))
-    found = re.search(r"implement\.py\S*\s+.*--session\s+[\"']?(%s--TKT-\d+)\b" % re.escape(session),
-                      command)
+    # across lines too (a command continued with a backslash), and with --session=<name> as well
+    found = re.search(r"implement\.py\S*\s+.*--session(?:\s+|=)[\"']?(%s--TKT-\d+)\b"
+                      % re.escape(session), command, re.DOTALL)
     if not found:
         return None
     replies.save_claim(data, session, agent, found.group(1))

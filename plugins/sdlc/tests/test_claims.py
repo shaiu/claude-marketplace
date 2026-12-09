@@ -12,7 +12,8 @@ import time
 import unittest
 from pathlib import Path
 
-from test_sync_plan import CONFIG, PLUGIN, QUERY, SESSION, Harness
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # also when run by file path
+from test_sync_plan import CONFIG, PLUGIN, QUERY, SESSION, Harness  # noqa: E402
 
 sys.path.insert(0, str(PLUGIN / "scripts"))
 import replies  # noqa: E402
@@ -22,13 +23,13 @@ DAY = 24 * 3600
 
 
 class ClaimTest(Harness):
-    def claim(self, agent_id, run_session, session=SESSION):
+    def claim(self, agent_id, run_session, session=SESSION, command=None):
         payload = {
             "session_id": session,
             "transcript_path": str(self.root / "project" / (session + ".jsonl")),
             "tool_name": "Bash",
-            "tool_input": {"command": "python3 /x/implement.py begin TKT-12 --phase start --data %s "
-                                      "--session %s" % (self.data, run_session)},
+            "tool_input": {"command": command or "python3 /x/implement.py begin TKT-12 --phase start "
+                                                 "--data %s --session %s" % (self.data, run_session)},
         }
         if agent_id:
             payload.update(agent_id=agent_id, agent_type="sdlc:sdlc-implementer")
@@ -79,6 +80,21 @@ class ClaimTest(Harness):
             self.assertEqual(process.stderr.read(), b"")
             process.stderr.close()
         self.assertEqual(self.claims(), {"a%d" % n: "%s--TKT-%d" % (SESSION, n) for n in range(16)})
+
+    def test_claim_across_continued_lines(self):
+        self.claim("a1", None, command="python3 /x/implement.py begin TKT-12 \\\n  --phase start \\\n"
+                                       "  --session %s--TKT-12" % SESSION)
+        self.assertEqual(self.claims(), {"a1": SESSION + "--TKT-12"})
+
+    def test_claim_with_session_equals(self):
+        self.claim("a1", None, command="python3 /x/implement.py begin TKT-12 --session=%s--TKT-12"
+                                       % SESSION)
+        self.assertEqual(self.claims(), {"a1": SESSION + "--TKT-12"})
+
+    def test_claim_ignores_foreign_session_on_continued_lines(self):
+        self.claim("a1", None, command="python3 /x/implement.py begin TKT-12 \\\n"
+                                       "  --session=OTHER--TKT-12")
+        self.assertIsNone(self.claims())
 
     def test_claim_ignores_foreign_session(self):
         self.claim("a1", "OTHER--TKT-12")
