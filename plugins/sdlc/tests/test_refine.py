@@ -524,7 +524,7 @@ class TicketRefine(RefineHarness):
         self.assertEqual(props["command"], "update_properties")
         self.assertEqual(props["properties"], {"Status": "Refined", "Key": "backoff",
                                                "Owner": "Agent", "Acceptance":
-                                               "python3 -m unittest tests.test_retry passes."})
+                                               "`python3 -m unittest tests.test_retry` passes."})
 
     def test_an_empty_repo_is_filled_from_this_checkout(self):
         writes = self.ok(self.ticket_drafted(Repo=""))["writes"]
@@ -577,10 +577,40 @@ class TicketRefine(RefineHarness):
         self.write(TICKET, "update_properties")
         self.fetch_ticket_page(self.brief_after(), Status="Refined", Key="backoff")
         properties = dict(self.ticket_row(Status="Refined", Key="backoff"), Owner="Agent",
-                          Acceptance="python3 -m unittest tests.test_retry passes.")
+                          Acceptance="<code>python3 -m unittest tests.test_retry</code> passes.")
         properties.pop("url")
         self.hook(FETCH, {"id": TICKET}, page_reply(TICKET, CONFIG["notion"]["tickets"],
                                                    properties, self.brief_after()))
+        self.assertEqual(self.ok(self.refine("check")), {"verified": True, "problems": []})
+
+    LIVE_ACCEPTED = {"text": "- grep -Eq '^Last checked: [0-9]{4}$' README.md exits 0.\n"
+                             "- `git diff --name-only main` lists only README.md.",
+                     "inferred": "the check"}
+
+    def test_acceptance_keeps_code_and_file_names_as_code(self):
+        # live, TKT-34: a bare README.md became a link to http://README.md in the property
+        sections = dict(TICKET_SECTIONS, **{"Accepted when": self.LIVE_ACCEPTED})
+        writes = self.ok(self.ticket_drafted({"sections": sections, "key": "b"}))["writes"]
+        self.assertEqual(update_calls(writes, "update_properties")[0]["properties"]["Acceptance"],
+                         "- grep -Eq '^Last checked: [0-9]{4}$' `README.md` exits 0. "
+                         "- `git diff --name-only main` lists only `README.md`.")
+
+    def test_check_reads_acceptance_as_notion_returns_it(self):
+        # live, TKT-34: Notion escapes ^ [ ] { } $ and returns inline code as <code> tags
+        sections = dict(TICKET_SECTIONS, **{"Accepted when": self.LIVE_ACCEPTED})
+        self.ok(self.ticket_drafted({"sections": sections, "key": "b"}))
+        self.write(TICKET)
+        self.write(TICKET, "update_properties")
+        brief = block(dict(sections, **{"Epic done when": {
+            "text": DONE_WHEN, "inferred": "nothing; copied from EPIC-3"}}),
+            ["Goal", "Epic done when", "Accepted when", "Out of scope", "Start from", "Merging",
+             "Read first"]) + FILED
+        properties = dict(self.ticket_row(Status="Refined", Key="b"), Owner="Agent", Acceptance=(
+            "- grep -Eq '\\^Last checked: \\[0-9\\]\\{4\\}\\$' <code>README.md</code> "
+            "exits 0. - <code>git diff --name-only main</code> lists only <code>README.md</code>."))
+        properties.pop("url")
+        self.hook(FETCH, {"id": TICKET}, page_reply(TICKET, CONFIG["notion"]["tickets"],
+                                                   properties, brief))
         self.assertEqual(self.ok(self.refine("check")), {"verified": True, "problems": []})
 
     def test_check_catches_a_status_left_behind_and_lost_text(self):

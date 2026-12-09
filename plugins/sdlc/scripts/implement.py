@@ -90,7 +90,7 @@ def plain(value):
     (GREETING\\_LANG), and turns words like greet.py into links."""
     text = re.sub(r"\[([^\]]*)\]\([^)\s]*\)", r"\1", str(value or ""))
     text = re.sub(r"<code>(.*?)</code>", r"`\1`", text)
-    text = re.sub(r"\\([\\`*_~\[\]()#+\-.!|<>{}])", r"\1", text)
+    text = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", text)  # any ASCII punctuation, as CommonMark
     return " ".join(html.unescape(text).split())
 
 
@@ -116,11 +116,28 @@ def section(lines, name):
     return "\n".join(found).strip() if found is not None else None
 
 
+# a brief written by /sdlc:refine or /sdlc:plan ends with this line; below it is the text the
+# ticket was filed with, and later a ## Changes log, neither of which is part of the brief
+BRIEF_END = re.compile(r"^(Refined by /sdlc:refine|Planned by /sdlc:plan) on \d{4}-\d{2}-\d{2}\b")
+INFERRED = re.compile(r"^Inferred:")  # /sdlc:refine's note on how a section was worked out
+
+
+def brief_section(brief, name):
+    """The text under a heading of the brief itself, without refine's Inferred notes."""
+    lines = []
+    for line in brief.splitlines():
+        if BRIEF_END.match(line.strip()):
+            break
+        if not INFERRED.match(line.strip()):
+            lines.append(line)
+    return section(lines, name)
+
+
 def read_first_paths(brief):
     """The brief's Read first paths as (path, repo); repo is None for this ticket's own repo.
     A path in another repository is written `path` in `owner/repo`."""
     # Notion's fetch shows inline code as <code>...</code>; a brief written by hand uses backticks
-    text = re.sub(r"</?code>", "`", section(brief.splitlines(), "Read first") or "")
+    text = re.sub(r"</?code>", "`", brief_section(brief, "Read first") or "")
     paths = []
     for line in text.splitlines():
         elsewhere = IN_REPO.search(line)
@@ -474,8 +491,8 @@ def pr_body(state, summary, changed):
         lines += ["## Note", "The brief changed in Notion after it was read. The copy above is "
                   "the one this work follows; see the ticket for the current text.", ""]
     # amendments need no section of their own: the brief above holds the ticket's ## Changes
-    first = section(state["first_brief"].splitlines(), "Accepted when")
-    latest = section(state["brief"].splitlines(), "Accepted when")
+    first = brief_section(state["first_brief"], "Accepted when")
+    latest = brief_section(state["brief"], "Accepted when")
     if flat(first or "") != flat(latest or ""):
         lines += ["## Acceptance changed", "When work started, Accepted when said:", "",
                   first or "(nothing)", "", "It now says what the brief above shows.", ""]
