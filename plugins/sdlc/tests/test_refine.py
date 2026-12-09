@@ -11,7 +11,7 @@ import subprocess
 import sys
 import unittest
 
-from test_sync_plan import CONFIG, EPIC, FETCH, SESSION, TODAY, UPDATE, Harness, epic_row, page, \
+from test_sync_plan import TIMEOUT, CONFIG, EPIC, FETCH, SESSION, TODAY, UPDATE, Harness, epic_row, page, \
     page_reply, ticket
 
 PLUGIN = __import__("pathlib").Path(__file__).resolve().parent.parent
@@ -52,7 +52,7 @@ FILED = ["## Context", "Retries never back off.", "", "## Noticed in", "- Repo: 
 
 def git(*args, cwd):
     done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                          cwd=str(cwd), capture_output=True, encoding="utf-8")
+                          cwd=str(cwd), capture_output=True, encoding="utf-8", timeout=TIMEOUT)
     assert done.returncode == 0, done.stderr
     return done.stdout.strip()
 
@@ -88,7 +88,7 @@ class RefineHarness(Harness):
         return subprocess.run(
             [sys.executable, str(REFINE), command, *args, "--data", str(self.data),
              "--session", session],
-            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
 
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -107,7 +107,7 @@ class RefineHarness(Harness):
                    "transcript_path": str(self.root / "t.jsonl"), "cwd": str(self.repo)}
         done = subprocess.run([sys.executable, str(APPROVAL)], input=json.dumps(payload),
                               capture_output=True, encoding="utf-8",
-                              env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
+                              env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)), timeout=TIMEOUT)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "")
 

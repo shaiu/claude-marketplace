@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from test_implement import ImplementHarness, git
-from test_sync_plan import CONFIG, EPIC, FETCH, SESSION, TODAY, UPDATE, epic_row, page, \
+from test_sync_plan import TIMEOUT, CONFIG, EPIC, FETCH, SESSION, TODAY, UPDATE, epic_row, page, \
     page_reply, ticket
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -120,7 +120,7 @@ class PlanHarness(ImplementHarness):
         extra = ["--session", SESSION] if session else []
         return subprocess.run(
             [sys.executable, str(PLAN), command, *args, "--data", str(self.data), *extra],
-            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
 
     # --- Notion, as the hook sees it ---
 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_implement import ImplementHarness  # noqa: E402
-from test_sync_plan import APP, CONFIG, EPIC, SESSION, TOOLS, epic_row, page, ticket  # noqa: E402
+from test_sync_plan import TIMEOUT, APP, CONFIG, EPIC, SESSION, TOOLS, epic_row, page, ticket  # noqa: E402
 
 PLUGIN = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN / "scripts"))
@@ -39,7 +39,7 @@ class RunHarness(ImplementHarness):
         extra = ["--session", SESSION] if session else []
         return subprocess.run(
             [sys.executable, str(RUN), command, *args, "--data", str(self.data), *extra],
-            capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
 
     def planned(self, rows, risk=None, max_parallel=None, in_epic=None):
         """begin, the reads a run makes, then plan; returns plan's output."""
@@ -417,7 +417,7 @@ class Next(RunHarness):
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", cwd=str(self.repo),
             env=self.env) for command, *rest in calls]
         for process, call in zip(processes, calls):
-            out, err = process.communicate()
+            out, err = process.communicate(timeout=TIMEOUT)
             self.assertEqual(process.returncode, 0, (call, err))
         after = json.loads(path.read_text())["tickets"]
         for n in range(1, 7):

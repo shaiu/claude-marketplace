@@ -4,6 +4,7 @@ real script with a fake `gh` on PATH.
 Run: python3 -m unittest discover -s plugins/sdlc/tests
 """
 
+import ast
 import json
 import os
 import subprocess
@@ -21,6 +22,7 @@ QUERY = "mcp__any_notion__notion-query-data-sources"
 FETCH = "mcp__any_notion__notion-fetch"
 UPDATE = "mcp__any_notion__notion-update-page"
 TODAY = date.today().isoformat()
+TIMEOUT = 120  # seconds; no test subprocess may wait longer
 APP = "owner/app"
 TOOLS = "owner/tools"
 
@@ -162,6 +164,8 @@ class Harness(unittest.TestCase):
             FAKE_GH_WORLD=str(self.world_file),
             FAKE_GH_CALLS=str(self.calls_file),
             GIT_CEILING_DIRECTORIES=str(self.root),
+            GIT_TERMINAL_PROMPT="0",
+            GIT_SSH_COMMAND="ssh -o BatchMode=yes",
             TZ="UTC",
         )
 
@@ -175,6 +179,7 @@ class Harness(unittest.TestCase):
             encoding="utf-8",
             cwd=str(cwd or self.repo),
             env=self.env,
+            timeout=TIMEOUT,
         )
 
     def sync(self, *args):
@@ -199,7 +204,7 @@ class Harness(unittest.TestCase):
             payload.update(agent_id=agent_id, agent_type="sdlc:sdlc-implementer")
         done = subprocess.run([sys.executable, str(HOOK)],
                               input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                              capture_output=True, env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
+                              capture_output=True, env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)), timeout=TIMEOUT)
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def query(self, view, rows, cursor=None, next_cursor=None, properties=None):
@@ -626,7 +631,7 @@ class SavedReplies(Harness):
 
     def test_the_hook_never_fails_the_tool_call(self):
         done = subprocess.run([sys.executable, str(HOOK)], input=b"not json", capture_output=True,
-                              env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
+                              env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)), timeout=TIMEOUT)
         self.assertEqual((done.returncode, done.stdout), (0, b""))
 
     def test_a_plan_without_begin_is_refused(self):
@@ -798,7 +803,7 @@ class Config(Harness):
         self.assertEqual(json.loads(result.stdout), CONFIG)
 
     def test_config_is_found_from_a_subdirectory_of_the_repo(self):
-        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True, timeout=TIMEOUT)
         nested = self.repo / "a" / "b"
         nested.mkdir(parents=True)
         result = self.run_script("config", cwd=nested)
@@ -825,6 +830,34 @@ class Config(Harness):
             result = self.run_script("config")
             self.assertEqual(result.returncode, 2, json.dumps(config))
             self.assertIn("sdlc.json", result.stderr)
+
+
+class HarnessSafetyTest(unittest.TestCase):
+    """A test must never hang with no name: every subprocess it starts has a timeout, and git and
+    ssh cannot ask a question nobody is there to answer."""
+
+    def test_every_test_subprocess_has_a_timeout(self):
+        loose = []
+        for path in sorted(Path(__file__).parent.glob("test_*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = ast.unparse(node.func)
+                waits = name in ("subprocess.run", "subprocess.check_output", "subprocess.check_call") \
+                    or name.endswith((".communicate", ".wait"))
+                if waits and not any(k.arg == "timeout" for k in node.keywords):
+                    loose.append("%s:%d %s" % (path.name, node.lineno, name))
+        self.assertEqual(loose, [])
+
+    def test_harness_env_never_prompts(self):
+        class Probe(Harness):
+            def runTest(self):
+                pass
+        probe = Probe()
+        probe.setUp()
+        probe.doCleanups()
+        self.assertEqual(probe.env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertEqual(probe.env["GIT_SSH_COMMAND"], "ssh -o BatchMode=yes")
 
 
 if __name__ == "__main__":

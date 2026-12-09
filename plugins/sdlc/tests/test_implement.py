@@ -10,7 +10,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from test_sync_plan import APP, CONFIG, EPIC, FETCH, SESSION, UPDATE, Harness, epic_row, page, \
+from test_sync_plan import TIMEOUT, APP, CONFIG, EPIC, FETCH, SESSION, UPDATE, Harness, epic_row, page, \
     page_reply, ticket
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -68,7 +68,7 @@ sys.stderr.write("unexpected gh call\n"); sys.exit(1)
 
 def git(*args, cwd):
     done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                          cwd=str(cwd), capture_output=True, encoding="utf-8")
+                          cwd=str(cwd), capture_output=True, encoding="utf-8", timeout=TIMEOUT)
     assert done.returncode == 0, done.stderr
     return done.stdout.strip()
 
@@ -109,7 +109,7 @@ class ImplementHarness(Harness):
             [sys.executable, str(IMPLEMENT), command, *args, "--data", str(self.data),
              "--session", SESSION],
             input=stdin, capture_output=True, encoding="utf-8", cwd=str(cwd or self.repo),
-            env=self.env)
+            env=self.env, timeout=TIMEOUT)
 
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -161,7 +161,7 @@ class ImplementHarness(Harness):
     def verify(self, worktree, commands="python3 retry.py\n"):
         return subprocess.run(
             [sys.executable, str(IMPLEMENT), "verify", "TKT-%d" % TKT, "--data", str(self.data)],
-            input=commands, capture_output=True, encoding="utf-8", cwd=str(worktree), env=self.env)
+            input=commands, capture_output=True, encoding="utf-8", cwd=str(worktree), env=self.env, timeout=TIMEOUT)
 
     def finishing(self, status="In progress", **fetched):
         self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "finish"))
@@ -638,7 +638,7 @@ class Report(ImplementHarness):
     def report(self, stdin, session=SESSION + "--TKT-%d" % TKT):
         return subprocess.run(
             [sys.executable, str(IMPLEMENT), "report", "--data", str(self.data), "--session", session],
-            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
 
     def saved(self):
         path = self.data / "implement" / ("TKT-%d.report.json" % TKT)

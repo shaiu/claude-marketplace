@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # also when run by file path
-from test_sync_plan import CONFIG, PLUGIN, SESSION, Harness  # noqa: E402
+from test_sync_plan import TIMEOUT, CONFIG, PLUGIN, SESSION, Harness  # noqa: E402
 
 sys.path.insert(0, str(PLUGIN / "scripts"))
 import ceiling  # noqa: E402
@@ -112,10 +112,10 @@ class CeilingTest(Harness):
         self.claim(CONFIG)
         env = dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data))
         done = subprocess.run([sys.executable, str(CEILING)], input=json.dumps(self.payload(parent)).encode(),
-                              capture_output=True, env=env)
+                              capture_output=True, env=env, timeout=TIMEOUT)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("150000 tokens", json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"])
-        done = subprocess.run([sys.executable, str(CEILING)], input=b"not json", capture_output=True, env=env)
+        done = subprocess.run([sys.executable, str(CEILING)], input=b"not json", capture_output=True, env=env, timeout=TIMEOUT)
         self.assertEqual(done.returncode, 0)
         self.assertEqual(done.stdout, b"")
 

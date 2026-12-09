@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # also when run by file path
-from test_sync_plan import CONFIG, PLUGIN, QUERY, SESSION, Harness  # noqa: E402
+from test_sync_plan import TIMEOUT, CONFIG, PLUGIN, QUERY, SESSION, Harness  # noqa: E402
 
 sys.path.insert(0, str(PLUGIN / "scripts"))
 import replies  # noqa: E402
@@ -34,7 +34,7 @@ class ClaimTest(Harness):
         if agent_id:
             payload.update(agent_id=agent_id, agent_type="sdlc:sdlc-implementer")
         done = subprocess.run([sys.executable, str(CLAIM)], input=json.dumps(payload).encode("utf-8"),
-                              capture_output=True, env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
+                              capture_output=True, env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)), timeout=TIMEOUT)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stderr, b"")
 
@@ -76,7 +76,7 @@ class ClaimTest(Harness):
             process.stdin.write(payload)
             process.stdin.close()
         for process, _ in running:
-            self.assertEqual(process.wait(), 0)
+            self.assertEqual(process.wait(timeout=TIMEOUT), 0)
             self.assertEqual(process.stderr.read(), b"")
             process.stderr.close()
         self.assertEqual(self.claims(), {"a%d" % n: "%s--TKT-%d" % (SESSION, n) for n in range(16)})
