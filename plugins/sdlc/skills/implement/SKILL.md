@@ -81,7 +81,7 @@ implement.py verify $ARGUMENTS --data "${CLAUDE_PLUGIN_DATA}" <<'SDLC_CHECKS'
 SDLC_CHECKS
 ```
 
-The script runs them itself in the worktree and records the result against the commit. If `passed` is false, fix the code, commit, and verify again. Never weaken a test or a check to make it pass. If you cannot make it pass, stop and report.
+The script runs them itself in the worktree and records the result against the commit. It also runs each one at the commit the work started from: at least one check must fail there, or none of them shows the work, and `passed` is false. A check that passes at both, such as the existing suite, only shows that nothing broke. If `passed` is false, fix the code, commit, and verify again. Never weaken a test or a check to make it pass. If you cannot make it pass, stop and report.
 
 ## 5. Finish
 
