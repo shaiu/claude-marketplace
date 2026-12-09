@@ -98,16 +98,29 @@ def new_state(epic, session, plan, max_parallel, risk_off, risk_missing, seen):
 
 # --- what to do next: pure ---------------------------------------------------
 
-def prompt_for(session, name, phase):
-    return ("Work ticket %s. Use --session %s--%s. Phase: %s. Follow your instructions; "
-            "end with implement.py report." % (name, session, name, phase))
+def review_message(path):
+    return ("Read %s; fix every must-fix finding, verify again, and finish. List every finding "
+            "you did not fix in the pull request summary. Then end with implement.py report." % path)
 
 
-def dispatch(session, name, ticket, phase, now):
+def prompt_for(session, name, phase, ticket, reviews):
+    """The dispatch prompt. A fresh agent has no conductor message to read, so for the phases that
+    carry one (review-fix, amend-approved) the prompt holds what the `send` message would hold."""
+    prompt = ("Work ticket %s. Use --session %s--%s. Phase: %s. Follow your instructions; "
+              "end with implement.py report." % (name, session, name, phase))
+    if phase == "review-fix" and name in reviews:
+        prompt += " " + review_message(reviews[name]["path"])
+    elif phase == "amend-approved" and ticket["stop"]:
+        prompt += (" The user approved this amend: %s Make it as the amend step says, then carry "
+                   "on from where you stopped." % ticket["stop"])
+    return prompt
+
+
+def dispatch(session, name, ticket, phase, now, reviews):
     ticket["state"], ticket["phase"] = "running", phase
     ticket["dispatched_at"], ticket["sent"], ticket["claim_lost"] = now, None, False
     return {"do": "dispatch", "ticket": name, "agent": ticket["agent"], "model": ticket["model"],
-            "prompt": prompt_for(session, name, phase)}
+            "prompt": prompt_for(session, name, phase, ticket, reviews)}
 
 
 def claimed_agent(claims, session, name):
@@ -121,7 +134,7 @@ def stopped(ticket, why):
     ticket["state"], ticket["result"], ticket["stop"] = "stopped", "STOPPED", why
 
 
-def consume(name, ticket, report, actions, now):
+def consume(name, ticket, report, actions, now, reviews):
     """Act on a report that has not been acted on."""
     ticket["last_report_at"], ticket["sent"] = report["at"], None
     ticket["pr"] = report.get("pr") or ticket["pr"]
@@ -149,14 +162,16 @@ def consume(name, ticket, report, actions, now):
     elif result == "RESUME":
         ticket["resumes"] += 1
         if ticket["resumes"] <= RESUMES:
-            ticket["state"], ticket["phase"] = "waiting", "resume"
+            # after the review, a fresh agent must be given the review again, not start over
+            ticket["state"] = "waiting"
+            ticket["phase"] = "review-fix" if ticket["reviewed"] and name in reviews else "resume"
         else:
             stopped(ticket, "Resumed %d times, and it still has not finished." % RESUMES)
     else:  # REFUSED: the message is kept for the summary
         stopped(ticket, report.get("stop") or "The implementer refused.")
 
 
-def send_or_dispatch(session, name, ticket, claims, message, phase, actions, now):
+def send_or_dispatch(session, name, ticket, claims, message, phase, actions, now, reviews):
     """Tell the ticket's own subagent; if no subagent claimed the ticket (or a send to it failed),
     start a fresh one."""
     agent_id = None if ticket["claim_lost"] else claimed_agent(claims, session, name)
@@ -164,7 +179,7 @@ def send_or_dispatch(session, name, ticket, claims, message, phase, actions, now
         ticket["state"], ticket["sent"], ticket["dispatched_at"] = "running", phase, now
         actions.append({"do": "send", "ticket": name, "agent_id": agent_id, "message": message})
     else:
-        actions.append(dispatch(session, name, ticket, phase, now))
+        actions.append(dispatch(session, name, ticket, phase, now, reviews))
 
 
 def next_actions(state, reports, reviews, claims, session, now=None):
@@ -181,16 +196,14 @@ def next_actions(state, reports, reviews, claims, session, now=None):
         ticket = tickets[name]
         report = reports.get(name)
         if ticket["state"] not in FINISHED and report and report["at"] > ticket["last_report_at"]:
-            consume(name, ticket, report, actions, now)
+            consume(name, ticket, report, actions, now, reviews)
 
         review = reviews.get(name)
         if ticket["state"] == "reviewing" and review \
                 and review["at"] > max(ticket["dispatched_at"] or 0, ticket["last_review_at"]):
             ticket["last_review_at"] = review["at"]
-            send_or_dispatch(session, name, ticket, claims, (
-                "Read %s; fix every must-fix finding, verify again, and finish. List every "
-                "finding you did not fix in the pull request summary. Then end with "
-                "implement.py report." % review["path"]), "review-fix", actions, now)
+            send_or_dispatch(session, name, ticket, claims, review_message(review["path"]),
+                             "review-fix", actions, now, reviews)
 
         if ticket["state"] == "asked" and ticket["answer"]:
             answer, ticket["answer"] = ticket["answer"], None
@@ -198,14 +211,15 @@ def next_actions(state, reports, reviews, claims, session, now=None):
                 send_or_dispatch(session, name, ticket, claims, (
                     "The user approved the amend you proposed. Make it as the amend step says, "
                     "then carry on from where you stopped and end with implement.py report."),
-                    "amend-approved", actions, now)
+                    "amend-approved", actions, now, reviews)
             else:
                 stopped(ticket, "%s (answered: %s)" % (ticket["stop"], answer))
 
     running = sum(t["state"] == "running" for t in tickets.values())
     for name in names:
         if tickets[name]["state"] == "waiting" and running < state["max_parallel"]:
-            actions.append(dispatch(session, name, tickets[name], tickets[name]["phase"], now))
+            actions.append(dispatch(session, name, tickets[name], tickets[name]["phase"], now,
+                                    reviews))
             running += 1
 
     if not actions:

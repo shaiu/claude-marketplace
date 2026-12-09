@@ -31,8 +31,10 @@ class Procedure(unittest.TestCase):
         text = PROCEDURE.read_text(encoding="utf-8").split(HEADINGS[-1])[1]
         for word in ("start", "review-fix", "amend-approved", "resume", "RESULT: STOP", "STOP:",
                      "TO FILE:", "REVIEW", "RESUME", "implement.py report", "TKT-n.review.md",
-                     "must-fix", "ceiling"):
+                     "must-fix", "ceiling", "dispatch prompt"):
             self.assertIn(word, text)
+        # both the message to a running agent and the prompt of a fresh one carry the content
+        self.assertEqual(text.count("dispatch prompt"), 2)
 
     def test_run_skill_is_user_only(self):
         text = RUN_SKILL.read_text(encoding="utf-8")

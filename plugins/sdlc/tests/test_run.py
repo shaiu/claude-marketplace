@@ -265,7 +265,11 @@ class Next(RunHarness):
         self.answer(1, "amend")
         actions = self.next()
         self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
-        self.assertIn("Phase: amend-approved.", actions[0]["prompt"])
+        base = ("Work ticket TKT-1. Use --session %s--TKT-1. Phase: amend-approved. Follow your "
+                "instructions; end with implement.py report." % SESSION)
+        self.assertTrue(actions[0]["prompt"].startswith(base + " "), actions[0]["prompt"])
+        # a fresh agent knows nothing of its own: the prompt names the amend the user approved
+        self.assertIn("The user approved this amend: Wrong; amend; amend.", actions[0]["prompt"])
         self.assertEqual(actions[0]["agent"], IMPLEMENTER)
 
     def test_split_send_back_and_stop_end_the_ticket(self):
@@ -329,10 +333,40 @@ class Next(RunHarness):
         self.review_file(1)
         actions = self.next()
         self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
-        self.assertIn("Phase: review-fix.", actions[0]["prompt"])
+        base = ("Work ticket TKT-1. Use --session %s--TKT-1. Phase: review-fix. Follow your "
+                "instructions; end with implement.py report." % SESSION)
+        self.assertTrue(actions[0]["prompt"].startswith(base + " "), actions[0]["prompt"])
+        # a fresh agent is told where the review is, or it would verify and ask for a second review
+        self.assertIn("Read %s;" % (self.data / "implement" / "TKT-1.review.md"), actions[0]["prompt"])
+        self.assertIn("must-fix", actions[0]["prompt"])
         self.assertEqual(actions[0]["agent"], HIGH)
         self.dispatched(1)
         self.assertEqual(self.next(), [{"do": "wait"}])
+
+    def test_resume_after_the_review_fix_round_gets_the_review_again(self):
+        self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
+        self.next()
+        self.dispatched(1)
+        self.local_state(1)
+        self.report(1, "REVIEW")
+        self.next()
+        path = self.review_file(1)
+        self.next()  # the review goes to the fixing agent (here by a fresh dispatch)
+        self.dispatched(1)
+        self.report(1, "RESUME")  # the fixing agent ran out of context
+        actions = self.next()
+        self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
+        self.assertIn("Phase: review-fix.", actions[0]["prompt"])
+        self.assertIn("Read %s;" % path, actions[0]["prompt"])
+
+    def test_resume_before_any_review_stays_resume(self):
+        self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
+        self.next()
+        self.dispatched(1)
+        self.report(1, "RESUME")
+        self.assertEqual(self.next()[0]["prompt"], (
+            "Work ticket TKT-1. Use --session %s--TKT-1. Phase: resume. Follow your instructions; "
+            "end with implement.py report." % SESSION))
 
     def test_an_old_review_file_is_not_a_new_review(self):
         self.review_file(1)
@@ -375,12 +409,13 @@ class Next(RunHarness):
         self.local_state(1)
         self.report(1, "REVIEW")
         self.next()
-        self.review_file(1)
+        path = self.review_file(1)
         self.assertEqual(self.kinds(self.next()), [("send", "TKT-1")])
         self.ok(self.run_py("send-failed", "EPIC-3", "TKT-1", session=False))
         actions = self.next()
         self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
         self.assertIn("Phase: review-fix.", actions[0]["prompt"])
+        self.assertIn("Read %s;" % path, actions[0]["prompt"])
         self.assertEqual(actions[0]["agent"], HIGH)
         self.assertEqual(self.next(), [{"do": "wait"}])
 
