@@ -358,6 +358,14 @@ class Propose(PlanHarness):
                      self.risky(backoff=dict(high, risk_reason="x" * 201)))
         self.ok(self.propose(self.risky(backoff=dict(high, risk_reason="x" * 200))))
 
+    def test_risk_reason_is_checked_for_escapes_and_secrets(self):
+        self.risk_on()
+        high = {"risk": "High"}
+        self.refused("backoff: risk_reason: Escape sequences", self.risky(
+            backoff=dict(high, risk_reason="Changes the limit.\\u00a0Careful.")))
+        self.refused("secret", self.risky(
+            backoff=dict(high, risk_reason="Calls the API with token=abcdefghijklmnop.")))
+
     def test_table_shows_risk_when_on(self):
         self.risk_on()
         self.ok(self.gated())

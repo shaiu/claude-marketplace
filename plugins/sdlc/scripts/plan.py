@@ -433,7 +433,7 @@ def validate(proposal, state, config):
             if held is None or held["type"] != "Runbook step":
                 problems.append("%s: hold_until must be the key of a proposed runbook step, not %s"
                                 % (t["key"], t["hold_until"]))
-        no_secrets(t["title"], *t["fields"].values())
+        no_secrets(t["title"], t.get("risk_reason"), *t["fields"].values())
     if not problems:
         cycle = find_cycle(tickets)
         if cycle:
@@ -465,6 +465,8 @@ def risk_problems(given, name, kind, config, problems):
         problems.append("%s: High needs a risk_reason, one line saying why" % name)
     elif "\n" in reason or "\r" in reason:
         problems.append("%s: risk_reason must be one line" % name)
+    elif ESCAPE.search(reason):
+        problems.append("%s: risk_reason: %s" % (name, ESCAPE_HELP))
     elif len(reason) > LONGEST_RISK_REASON:
         problems.append("%s: risk_reason is %d characters; at most %d"
                         % (name, len(reason), LONGEST_RISK_REASON))
