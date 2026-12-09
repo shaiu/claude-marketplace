@@ -453,31 +453,59 @@ def verify(args):
         raise Stop("Give the check commands on stdin, one per line: the tests the brief's "
                    "Accepted when names.")
     commit = git(worktree, "rev-parse", "HEAD")
-    results = []
-    for command in commands:
-        try:
-            done = subprocess.run(["bash", "-c", command], cwd=str(worktree), capture_output=True,
-                                  encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT)
-            code, output = done.returncode, done.stdout + done.stderr
-        except subprocess.TimeoutExpired:
-            code, output = -1, "timed out after %d seconds" % CHECK_TIMEOUT
-        tail = "\n".join(output.rstrip().splitlines()[-TAIL_LINES:])[-TAIL_CHARS:]
-        results.append({"command": command, "exit": code, "tail": tail})
     notes = []
+    results = [dict(command=command, **run_check(command, worktree)) for command in commands]
     moved = git(worktree, "rev-parse", "HEAD") != commit
     if moved:
         notes.append("The commit changed while the checks ran.")
-    # the tree was clean before the checks, so every untracked file now is one they made
+    clean_up(worktree, notes)
+    # A check that passes before the work proves nothing about it, so each one also runs at the
+    # start commit, once per command (the start never changes).
+    at_start = state.setdefault("at_start", {})
+    missing = [command for command in commands if command not in at_start]
+    if missing and not moved:
+        git(worktree, "checkout", "-q", "--detach", state["base"])
+        try:
+            for command in missing:
+                at_start[command] = run_check(command, worktree)["exit"]
+            clean_up(worktree, notes)
+        finally:
+            git(worktree, "checkout", "-q", state["branch"])
+        save_state(args.data, state)
+    for result in results:
+        result["at_start"] = at_start.get(result["command"])
+    shows_work = any(r["at_start"] not in (None, 0) for r in results)
+    if not moved and not shows_work:
+        notes.append("Every check also passes at the start commit %s, before any of this work, so "
+                     "none of them shows the work. Add the check that fails without the work and "
+                     "passes with it, such as the new test the brief's Accepted when names. If the "
+                     "brief names no such check, stop and report: the brief needs one."
+                     % state["base"][:12])
+    passed = not moved and shows_work and all(r["exit"] == 0 for r in results)
+    state["verify"] = {"commit": commit, "at": now(), "passed": passed, "results": results}
+    save_state(args.data, state)
+    return {"commit": commit, "passed": passed, "notes": notes,
+            "results": [{"command": r["command"], "exit": r["exit"], "at_start": r["at_start"]}
+                        for r in results]}
+
+
+def run_check(command, worktree):
+    try:
+        done = subprocess.run(["bash", "-c", command], cwd=str(worktree), capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=CHECK_TIMEOUT)
+        code, output = done.returncode, done.stdout + done.stderr
+    except subprocess.TimeoutExpired:
+        code, output = -1, "timed out after %d seconds" % CHECK_TIMEOUT
+    return {"exit": code, "tail": "\n".join(output.rstrip().splitlines()[-TAIL_LINES:])[-TAIL_CHARS:]}
+
+
+def clean_up(worktree, notes):
+    """The tree was clean before the checks, so every untracked file now is one they made."""
     left = git(worktree, "clean", "-fd", "--dry-run")
     if left:
         git(worktree, "clean", "-fdq")
         notes.append("Removed what the checks left in the worktree: %s"
                      % ", ".join(line.replace("Would remove ", "") for line in left.splitlines()))
-    passed = not moved and all(r["exit"] == 0 for r in results)
-    state["verify"] = {"commit": commit, "at": now(), "passed": passed, "results": results}
-    save_state(args.data, state)
-    return {"commit": commit, "passed": passed, "notes": notes,
-            "results": [{"command": r["command"], "exit": r["exit"]} for r in results]}
 
 
 # --- finish ------------------------------------------------------------------
@@ -499,7 +527,10 @@ def pr_body(state, summary, changed):
     lines += ["## What was done", summary, "", "## Verification",
               "At commit `%s` (%s):" % (state["verify"]["commit"][:12], state["verify"]["at"])]
     for result in state["verify"]["results"]:
-        lines += ["", "- `%s`: exit %d" % (result["command"], result["exit"]), "",
+        start = result.get("at_start")
+        lines += ["", "- `%s`: exit %d%s" % (result["command"], result["exit"],
+                                             "" if start is None else
+                                             " (at the start commit: exit %d)" % start), "",
                   "~~~", result["tail"] or "(no output)", "~~~"]
     lines += ["", "Opened by /sdlc:implement (sdlc %s) on %s." % (version(), date.today().isoformat()),
               "", "Epic: EPIC-%d" % state["epic"], "Ticket: TKT-%d" % state["number"],

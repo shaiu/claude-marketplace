@@ -392,7 +392,7 @@ class Verify(ImplementHarness):
 
     def test_what_the_checks_leave_is_removed_so_verify_can_run_again(self):
         worktree = self.committed(self.started())
-        result = self.ok(self.verify(worktree, "mkdir -p out && echo x > out/report.txt\n"))
+        result = self.ok(self.verify(worktree, "python3 retry.py\nmkdir -p out && echo x > out/report.txt\n"))
         self.assertTrue(result["passed"])
         self.assertFalse((worktree / "out").exists())
         self.assertTrue(any("out/" in note for note in result["notes"]))
@@ -402,6 +402,37 @@ class Verify(ImplementHarness):
         worktree = self.committed(self.started())
         (worktree / "helper.py").write_text("x = 1\n")  # a test could pass only because of it
         self.stops(self.verify(worktree), "helper.py")
+
+    def test_checks_that_also_pass_at_the_start_commit_prove_nothing(self):
+        worktree = self.committed(self.started())
+        result = self.ok(self.verify(worktree, "git diff --name-only main\necho done\n"))
+        self.assertFalse(result["passed"])
+        self.assertEqual([r["exit"] for r in result["results"]], [0, 0])
+        self.assertEqual([r["at_start"] for r in result["results"]], [0, 0])
+        self.assertTrue(any("fails without the work" in note for note in result["notes"]))
+
+    def test_a_check_that_fails_at_the_start_commit_shows_the_work(self):
+        worktree = self.committed(self.started())
+        result = self.ok(self.verify(worktree, "python3 retry.py\necho done\n"))
+        self.assertTrue(result["passed"])
+        self.assertNotEqual(result["results"][0]["at_start"], 0)
+        self.assertEqual(result["results"][1]["at_start"], 0)
+
+    def test_the_worktree_is_back_on_the_branch_after_the_start_run(self):
+        worktree = self.committed(self.started())
+        commit = git("rev-parse", "HEAD", cwd=worktree)
+        self.ok(self.verify(worktree, "python3 retry.py\ntouch made-at-start.txt\n"))
+        self.assertEqual(git("branch", "--show-current", cwd=worktree), BRANCH)
+        self.assertEqual(git("rev-parse", "HEAD", cwd=worktree), commit)
+        self.assertEqual(git("status", "--porcelain", cwd=worktree), "")
+
+    def test_the_start_commit_runs_each_command_once(self):
+        worktree = self.committed(self.started())
+        runs = self.root / "runs.txt"
+        command = "echo x >> %s; python3 retry.py\n" % runs
+        self.ok(self.verify(worktree, command))
+        self.ok(self.verify(worktree, command))
+        self.assertEqual(len(runs.read_text().splitlines()), 3)  # HEAD twice, the start once
 
     def test_refuses_no_commands(self):
         worktree = self.committed(self.started())
@@ -436,7 +467,7 @@ class Finish(ImplementHarness):
         self.assertIn("Back off between retries.", body)
         self.assertIn("UTC", body.splitlines()[1])
         self.assertIn("Added a backoff to the retry loop.", body)
-        self.assertIn("`python3 retry.py`", body)
+        self.assertIn("`python3 retry.py`: exit 0 (at the start commit: exit 2)", body)
         self.assertIn("sdlc 0.", body)
         self.assertEqual(body.rstrip().splitlines()[-3:],
                          ["Epic: EPIC-3", "Ticket: TKT-12", "Task: k12"])
