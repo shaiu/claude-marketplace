@@ -3,6 +3,7 @@
 
 Run as a PostToolUse hook, it saves the replies about the configured databases, and only while a
 run of /sdlc:sync, /sdlc:ticket, /sdlc:implement or /sdlc:refine is open for the session. Their scripts read them back.
+A subagent's replies go to the ticket run it claimed (claim.py), never to the session's own run.
 """
 
 from __future__ import annotations
@@ -86,9 +87,16 @@ def run_folder(data, session):
 def begin(data, session, config, command="sync", details=None):
     runs = run_folder(data, session).parent
     now = time.time_ns()
+    # only this exact run starts over; a ticket run (<session>--TKT-n) is left alone unless a day old
     for old in runs.glob("*"):
         if old.name == session or _started(old) < now - 24 * 3600 * SECOND:
             shutil.rmtree(old, ignore_errors=True)
+    for old in (Path(data) / "claims").glob("*.json*"):
+        try:
+            if old.stat().st_mtime_ns < now - 24 * 3600 * SECOND:
+                old.unlink()
+        except OSError:
+            pass
     folder = runs / session
     folder.mkdir(parents=True, mode=0o700)
     _save(folder / "run.json", {"started": now, "config": config, "command": command,
@@ -106,6 +114,49 @@ def _started(folder):
         return 0
 
 
+# --- which subagent works on which ticket run -------------------------------
+
+def claims_path(data, session):
+    """<data>/claims/<session>.json: {agent_id: "<session>--TKT-n"}, written by the claim hook."""
+    run_folder(data, session)
+    return Path(data) / "claims" / ("%s.json" % session)
+
+
+def _claims(path):
+    try:
+        claims = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def save_claim(data, session, agent_id, folder_name):
+    import fcntl  # only the hook needs it
+
+    run_folder(data, folder_name)
+    path = claims_path(data, session)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # hooks of parallel subagents run at once: without the lock one claim could undo another
+    lock = os.open(str(path.parent), os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        claims = _claims(path)
+        claims[str(agent_id)] = folder_name
+        temp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+        _save(temp, claims)
+        os.replace(str(temp), str(path))
+    finally:
+        os.close(lock)
+
+
+def claimed_folder(data, session, agent_id):
+    """The run folder the agent claimed, or None. Only a ticket run of this same session counts."""
+    name = _claims(claims_path(data, session)).get(str(agent_id))
+    if not isinstance(name, str) or not re.fullmatch(re.escape(session) + r"--TKT-\d+", name):
+        return None
+    return run_folder(data, name)
+
+
 def _save(path, record):
     descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -115,7 +166,14 @@ def _save(path, record):
 # --- the hook ----------------------------------------------------------------
 
 def capture(payload, data):
-    folder = run_folder(data, payload.get("session_id"))
+    session, agent = payload.get("session_id"), payload.get("agent_id")
+    if agent:
+        # a subagent shares the session's id: its replies belong only to the ticket run it claimed
+        folder = claimed_folder(data, session, agent)
+        if folder is None:
+            return
+    else:
+        folder = run_folder(data, session)
     if _started(folder) < time.time_ns() - RUN_LASTS:
         return
     config = json.loads((folder / "run.json").read_text(encoding="utf-8"))["config"]

@@ -187,7 +187,7 @@ class Harness(unittest.TestCase):
 
     # --- what Claude Code hands the hook after each Notion call ---
 
-    def hook(self, tool, tool_input, reply, session=SESSION):
+    def hook(self, tool, tool_input, reply, session=SESSION, agent_id=None):
         payload = {
             "session_id": session,
             "transcript_path": str(self.root / "project" / (session + ".jsonl")),
@@ -195,6 +195,8 @@ class Harness(unittest.TestCase):
             "tool_input": tool_input,
             "tool_response": reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False),
         }
+        if agent_id:
+            payload.update(agent_id=agent_id, agent_type="sdlc:sdlc-implementer")
         done = subprocess.run([sys.executable, str(HOOK)],
                               input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                               capture_output=True, env=dict(self.env, CLAUDE_PLUGIN_DATA=str(self.data)))
