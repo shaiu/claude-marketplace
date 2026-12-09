@@ -99,6 +99,9 @@ class RunHarness(ImplementHarness):
     def summary(self):
         return self.ok(self.run_py("summary", "EPIC-3", session=False))
 
+    def waiting(self, running, asked=()):
+        return [{"do": "wait", "running": list(running), "asked": list(asked)}]
+
     def kinds(self, actions):
         return [(a["do"], a.get("ticket")) for a in actions]
 
@@ -188,7 +191,7 @@ class Next(RunHarness):
             "prompt": "Work ticket TKT-1. Use --session %s--TKT-1. Phase: start. Follow your "
                       "instructions; end with implement.py report." % SESSION}])
         self.dispatched(1)
-        self.assertEqual(self.next(), [{"do": "wait"}])  # nothing repeats, the agent still runs
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))  # nothing repeats, the agent still runs
 
     def test_resume_phase_for_an_interrupted_ticket(self):
         self.local_state(1)
@@ -202,7 +205,7 @@ class Next(RunHarness):
                                                ("dispatch", "TKT-3")])
         for n in (1, 2, 3):
             self.dispatched(n)
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1","TKT-2","TKT-3"], []))
         self.report(2, "DONE", pr="https://github.com/owner/app/pull/2")
         self.assertEqual(self.kinds(self.next()), [("dispatch", "TKT-4")])
 
@@ -215,7 +218,7 @@ class Next(RunHarness):
         self.assertEqual(self.kinds(actions), [("dispatch", "TKT-1")])
         self.assertIn("Phase: resume.", actions[0]["prompt"])
         self.dispatched(1)
-        self.assertEqual(self.next(), [{"do": "wait"}])  # the RESUME report is not acted on twice
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))  # the RESUME report is not acted on twice
         self.report(1, "DONE", pr="https://github.com/owner/app/pull/9")
         self.assertEqual(self.next(), [{"do": "done"}])
         self.assertEqual(self.next(), [{"do": "done"}])
@@ -243,13 +246,24 @@ class Next(RunHarness):
         self.assertEqual(self.next(), [
             {"do": "ask", "ticket": "TKT-1",
              "stop": "The brief names a file that does not exist; amend; amend it."}])
-        self.assertEqual(self.next(), [{"do": "wait"}])  # asked once; ticket 2 keeps running
+        self.assertEqual(self.next(), self.waiting(["TKT-2"], ["TKT-1"]))  # asked once; ticket 2 keeps running
         self.answer(1, "amend")
         actions = self.next()
         self.assertEqual(self.kinds(actions), [("send", "TKT-1")])
         self.assertEqual(actions[0]["agent_id"], "agent-one")
         self.assertIn("The user approved the amend you proposed.", actions[0]["message"])
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1","TKT-2"], []))
+
+    def test_wait_names_the_asked_ticket_when_nothing_else_runs(self):
+        # the skill must not take an open question for a stuck ticket
+        self.planned([row(1), row(2)])
+        self.next()
+        self.dispatched(1)
+        self.dispatched(2)
+        self.report(1, "STOP", stop="Wrong; amend; amend.")
+        self.report(2, "DONE")
+        self.assertEqual(self.kinds(self.next()), [("ask", "TKT-1")])
+        self.assertEqual(self.next(), self.waiting([], ["TKT-1"]))
 
     def test_an_answer_needs_an_asked_ticket(self):
         self.planned([row(1)])
@@ -309,14 +323,14 @@ class Next(RunHarness):
         self.assertEqual(actions[0]["prompt"], (
             "Review ticket TKT-2. Worktree: /w/epic-3-k2. Start commit: abc2. State file: %s. "
             "Follow your instructions." % (self.data / "implement" / "TKT-2.json")))
-        self.assertEqual(self.next(), [{"do": "wait"}])  # the reviewer is still working
+        self.assertEqual(self.next(), self.waiting(["TKT-2"], []))  # the reviewer is still working
         path = self.review_file(2)
         sent = self.next()
         self.assertEqual(self.kinds(sent), [("send", "TKT-2")])
         self.assertEqual(sent[0]["agent_id"], "high-agent")
         self.assertIn(str(path), sent[0]["message"])
         self.assertIn("must-fix", sent[0]["message"])
-        self.assertEqual(self.next(), [{"do": "wait"}])  # the review is not sent twice
+        self.assertEqual(self.next(), self.waiting(["TKT-2"], []))  # the review is not sent twice
         self.report(2, "REVIEW")
         self.assertEqual(self.next(), [{"do": "done"}])
         shown = self.summary()["tickets"][0]
@@ -341,7 +355,7 @@ class Next(RunHarness):
         self.assertIn("must-fix", actions[0]["prompt"])
         self.assertEqual(actions[0]["agent"], HIGH)
         self.dispatched(1)
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))
 
     def test_resume_after_the_review_fix_round_gets_the_review_again(self):
         self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
@@ -377,7 +391,7 @@ class Next(RunHarness):
         self.dispatched(1)
         self.report(1, "REVIEW")
         self.assertEqual(self.kinds(self.next()), [("review", "TKT-1")])
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))
 
     def test_a_stale_review_is_ignored_when_dispatched_is_never_called(self):
         self.review_file(1)  # left by an earlier run
@@ -387,7 +401,7 @@ class Next(RunHarness):
         self.next()
         self.report(1, "REVIEW")
         self.assertEqual(self.kinds(self.next()), [("review", "TKT-1")])  # and no send
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))
         path = self.review_file(1)
         sent = self.next()
         self.assertEqual(self.kinds(sent), [("send", "TKT-1")])
@@ -400,7 +414,7 @@ class Next(RunHarness):
         self.report(1, "REVIEW")
         self.next()
         self.dispatched(1)
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))
 
     def test_send_failed_review_fix_dispatches_a_fresh_high_implementer(self):
         self.planned([row(1, Risk="High", Risk_reason="money")], risk=True)
@@ -417,7 +431,7 @@ class Next(RunHarness):
         self.assertIn("Phase: review-fix.", actions[0]["prompt"])
         self.assertIn("Read %s;" % path, actions[0]["prompt"])
         self.assertEqual(actions[0]["agent"], HIGH)
-        self.assertEqual(self.next(), [{"do": "wait"}])
+        self.assertEqual(self.next(), self.waiting(["TKT-1"], []))
 
     def test_send_failed_amend_dispatches_amend_approved(self):
         self.planned([row(1)])

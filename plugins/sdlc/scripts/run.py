@@ -224,7 +224,13 @@ def next_actions(state, reports, reviews, claims, session, now=None):
 
     if not actions:
         busy = any(t["state"] not in FINISHED for t in tickets.values())
-        actions.append({"do": "wait" if busy else "done"})
+        if busy:
+            # `asked` is an open question for the user, not a stuck ticket: the skill keeps it in
+            # front of the user. Only `running` tickets with no live background agent are stuck.
+            actions.append({"do": "wait", "running": [n for n in names if tickets[n]["state"] in ("running", "reviewing")],
+                            "asked": [n for n in names if tickets[n]["state"] == "asked"]})
+        else:
+            actions.append({"do": "done"})
     return actions, state
 
 
