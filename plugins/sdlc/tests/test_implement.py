@@ -684,6 +684,26 @@ class Report(ImplementHarness):
         self.assertIsNone(report["pr"])
         self.assertEqual(report["checks"], [])
 
+    def test_report_keeps_a_stop_wrapped_over_several_lines(self):
+        self.started()
+        self.ok(self.report("RESULT: STOP\nSTOP: the brief names a file that is gone;\n"
+                            "amend the ticket to name `fetch.py`;\n  my recommendation: amend\n"))
+        self.assertEqual(self.saved()["stop"], "the brief names a file that is gone;\n"
+                         "amend the ticket to name `fetch.py`;\nmy recommendation: amend")
+
+    def test_report_keeps_a_to_file_wrapped_over_several_lines(self):
+        self.started()
+        self.ok(self.report("RESULT: RESUME\nTO FILE: retry loop has no jitter,\nso it hammers the API\n"
+                            "TO FILE: importer logs the token\n\nstray words after a blank line\n"))
+        self.assertEqual(self.saved()["to_file"], [
+            "retry loop has no jitter,\nso it hammers the API", "importer logs the token"])
+        self.assertEqual(self.saved()["result"], "RESUME")
+
+    def test_report_ignores_lines_after_result(self):
+        self.started()
+        self.ok(self.report("RESULT: RESUME\nthe agent chats here\n"))
+        self.assertEqual(self.saved()["result"], "RESUME")
+
     def test_report_review_needs_passing_verify(self):
         worktree = self.committed(self.started())
         self.stops(self.report("RESULT: REVIEW\n"), "verify")

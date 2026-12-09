@@ -111,7 +111,7 @@ Only if `/sdlc:run` dispatched you. Everything above holds, with these differenc
   ```bash
   implement.py report <run> <<'SDLC_REPORT'
   RESULT: <DONE | REVIEW | STOP | RESUME | REFUSED>
-  STOP: <only with STOP: the problem; amend, split or send back; your recommendation>
+  STOP: <only with STOP: the problem; amend, split or send back; your recommendation. It may wrap over several lines>
   TO FILE: <one line for each piece of new work, if any>
   SDLC_REPORT
   ```

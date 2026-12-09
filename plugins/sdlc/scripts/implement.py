@@ -680,12 +680,21 @@ def report_ticket(data, session):
 
 
 def report_lines(text):
-    """RESULT, STOP and TO FILE from the report's stdin; any other line is ignored."""
+    """RESULT, STOP and TO FILE from the report's stdin. A STOP or TO FILE that wraps over several
+    lines keeps them all: a line with no label, straight after one, continues it. A blank line ends
+    that. Any other line is ignored, and so is anything after RESULT."""
     found = {"RESULT": [], "STOP": [], "TO FILE": []}
+    last = None  # the list whose newest entry a plain line continues
     for line in text.splitlines():
         label, colon, rest = line.partition(":")
-        if colon and label.strip().upper() in found:
-            found[label.strip().upper()].append(" ".join(rest.split()))
+        name = label.strip().upper() if colon else None
+        if name in found:
+            found[name].append(" ".join(rest.split()))
+            last = found[name] if name != "RESULT" else None
+        elif last is not None and line.strip():
+            last[-1] += "\n" + " ".join(line.split())
+        else:
+            last = None
     return found
 
 
