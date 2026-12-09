@@ -1,0 +1,38 @@
+"""Tests that the implement procedure lives in one file, which the skill (and later the agents) point at.
+
+Run: python3 -m unittest discover -s plugins/sdlc/tests
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parent.parent
+SKILL = PLUGIN / "skills" / "implement" / "SKILL.md"
+PROCEDURE = PLUGIN / "references" / "implement-procedure.md"
+
+HEADINGS = ["## 1. Start", "## 2. Read before coding", "## 3. Work", "## 4. Verify",
+            "## 5. Finish", "## 6. Report", "## 7. When you run as a subagent"]
+
+
+class Procedure(unittest.TestCase):
+    def test_skill_points_at_procedure(self):
+        skill = SKILL.read_text(encoding="utf-8")
+        self.assertIn("references/implement-procedure.md", skill)
+        self.assertNotIn("## 4. Verify", skill)
+
+    def test_procedure_has_every_section(self):
+        text = PROCEDURE.read_text(encoding="utf-8")
+        found = [line for line in text.splitlines() if re.match(r"## \d\. ", line)]
+        self.assertEqual(found, HEADINGS)
+
+    def test_the_subagent_section_covers_every_path(self):
+        text = PROCEDURE.read_text(encoding="utf-8").split(HEADINGS[-1])[1]
+        for word in ("start", "review-fix", "amend-approved", "resume", "RESULT: STOP", "STOP:",
+                     "TO FILE:", "REVIEW", "RESUME", "implement.py report", "TKT-n.review.md",
+                     "must-fix", "ceiling"):
+            self.assertIn(word, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,8 +8,11 @@
     implement.py finish   push, open the pull request (summary on stdin), print the status write
     implement.py check    compare the ticket, fetched again, with the write just made
     implement.py end      close the run; the ticket's state stays for the next phase
+    implement.py report   a subagent's last step: RESULT/STOP/TO FILE lines on stdin become
+                          <data>/implement/TKT-n.report.json
 
-All take --data <plugin data folder>; all but verify take --session <session id>.
+All take --data <plugin data folder>; all but verify take --session <session id>. A subagent's
+session is <session>--TKT-n, which is how report finds the ticket.
 Exit codes: 0 ok, 2 stop (write nothing), 3 Notion must first be read as {"need": [...]} says.
 A ticket's state between phases is kept in <data>/implement/TKT-n.json.
 """
@@ -24,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -36,6 +40,8 @@ PLUGIN = Path(__file__).resolve().parent.parent
 TICKET_ID = re.compile(r"^\s*(?:TKT-)?(\d+)\s*$", re.IGNORECASE)
 HEADING = re.compile(r"^\s*#{1,6}\s+(?:\d+\.\s*)?(.*?)\s*$")
 IN_REPO = re.compile(r"\s+in\s+`([^`/\s]+/[^`/\s]+)`\s*$")
+TICKET_SESSION = re.compile(r"--TKT-(\d+)$")
+RESULTS = ("DONE", "REVIEW", "STOP", "RESUME", "REFUSED")
 PR_LINK = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
 CHECK_TIMEOUT = 30 * 60
 TAIL_LINES = 30
@@ -615,7 +621,7 @@ def finish(args):
                 raise Stop("gh did not print the pull request's URL:\n%s" % out.strip())
             url, draft = links[-1], bool(hold)
         target = "Held" if hold else "In review"
-        state.update(pr=url, draft=draft, target=target, summary=summary)
+        state.update(pr=url, draft=draft, target=target, summary=summary, notes=notes)
         save_state(args.data, state)
 
     saved.save("expect", {"Status": target, "PR": state["pr"]})
@@ -656,12 +662,75 @@ def check(args):
     return {"verified": not problems, "problems": problems}
 
 
+# --- report ------------------------------------------------------------------
+
+def report_ticket(data, session):
+    """The ticket a report is about: the one in the session's name (a subagent's session is
+    <session>--TKT-n, and `end` has already closed that run), or else the open run's."""
+    named = TICKET_SESSION.search(session or "")
+    if named:
+        return int(named.group(1))
+    try:
+        folder = replies.run_folder(data, session)
+        details = json.loads((folder / "run.json").read_text(encoding="utf-8")).get("details") or {}
+        return int(details["ticket"])
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Stop("No ticket to report on: the session is not <session>--TKT-n and no ticket run "
+                   "is open.")
+
+
+def report_lines(text):
+    """RESULT, STOP and TO FILE from the report's stdin; any other line is ignored."""
+    found = {"RESULT": [], "STOP": [], "TO FILE": []}
+    for line in text.splitlines():
+        label, colon, rest = line.partition(":")
+        if colon and label.strip().upper() in found:
+            found[label.strip().upper()].append(" ".join(rest.split()))
+    return found
+
+
+def report(args):
+    number = report_ticket(args.data, args.session)
+    state = load_state(args.data, number)
+    if state is None:
+        raise Stop("TKT-%d has not been started on this machine." % number)
+    found = report_lines(sys.stdin.read())
+    result = found["RESULT"][0].upper() if len(found["RESULT"]) == 1 else None
+    if result not in RESULTS:
+        raise Stop("Give one line \"RESULT: <result>\" on stdin, with the result one of %s."
+                   % ", ".join(RESULTS))
+    stop = " ".join(line for line in found["STOP"] if line) or None
+    if result == "STOP" and not stop:
+        raise Stop("RESULT: STOP needs a line \"STOP: <the problem; amend, split or send back; "
+                   "your recommendation>\".")
+    if result == "DONE" and not state.get("pr"):
+        raise Stop("RESULT: DONE needs a pull request, and TKT-%d has none. Run the finish step."
+                   % number)
+    verified = state.get("verify") or {}
+    if result == "REVIEW":
+        worktree = Path(state["worktree"])
+        if not worktree.is_dir() or not verified.get("passed") \
+                or verified.get("commit") != git(worktree, "rev-parse", "HEAD"):
+            raise Stop("RESULT: REVIEW needs checks that passed at the current commit. Run "
+                       "`implement.py verify` again.")
+    record = {
+        "ticket": "TKT-%d" % number, "result": result, "status": state.get("target"),
+        "pr": state.get("pr"),
+        "checks": [{"command": r["command"], "exit": r["exit"]} for r in verified.get("results", [])],
+        "notes": state.get("notes", []), "stop": stop,
+        "to_file": [line for line in found["TO FILE"] if line], "at": time.time_ns(),
+    }
+    path = state_path(args.data, number).with_name("TKT-%d.report.json" % number)
+    replies._save(path, record)
+    return {"reported": record["ticket"], "result": result}
+
+
 # --- command line ------------------------------------------------------------
 
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="implement.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("begin", "start", "amend", "verify", "finish", "check", "end"):
+    for name in ("begin", "start", "amend", "verify", "finish", "check", "end", "report"):
         command = commands.add_parser(name)
         command.add_argument("--data", required=True)
         if name in ("begin", "verify"):
@@ -682,7 +751,7 @@ def main(argv):
             result = {"ended": True}
         else:
             result = {"begin": begin, "start": start, "amend": amend, "verify": verify,
-                      "finish": finish, "check": check}[args.command](args)
+                      "finish": finish, "check": check, "report": report}[args.command](args)
     except Need as need:
         print(json.dumps({"need": need.reads}, ensure_ascii=False))
         return 3
