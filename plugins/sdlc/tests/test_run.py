@@ -265,6 +265,15 @@ class Next(RunHarness):
         self.assertEqual(self.kinds(self.next()), [("ask", "TKT-1")])
         self.assertEqual(self.next(), self.waiting([], ["TKT-1"]))
 
+    def test_next_refuses_a_run_planned_in_another_session(self):
+        self.planned([row(1)])
+        self.stops(self.run_py("next", "EPIC-3", "--session", "another-session", session=False),
+                   "This run was planned in another session. Run /sdlc:run EPIC-3 again.")
+        state = json.loads((self.data / "run" / "EPIC-3.json").read_text())
+        self.assertEqual(state["tickets"]["TKT-1"]["state"], "waiting")  # nothing was dispatched
+        same = self.ok(self.run_py("next", "EPIC-3", "--session", SESSION, session=False))
+        self.assertEqual(self.kinds(same["actions"]), [("dispatch", "TKT-1")])
+
     def test_an_answer_needs_an_asked_ticket(self):
         self.planned([row(1)])
         self.next()

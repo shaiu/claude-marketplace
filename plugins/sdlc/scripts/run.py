@@ -4,13 +4,14 @@
     run.py begin EPIC-n    open a run; prints the Notion reads to make (both views, then the epic)
     run.py plan EPIC-n     choose the tickets, give each a Risk, agent and model; save run/EPIC-n.json
     run.py next EPIC-n     the actions to do now: dispatch, send, review, ask, wait or done
+                           (--session <id>, if given, must be the session that planned the run)
     run.py dispatched EPIC-n TKT-n   a dispatch was made: stamp the time again (next stamps it too)
     run.py send-failed EPIC-n TKT-n  a SendMessage failed: next starts a fresh subagent instead
     run.py answer EPIC-n TKT-n amend|split|send-back|stop   the user's answer to an ask
     run.py summary EPIC-n  what to tell the user at the end
     run.py end             close the Notion run (plan already does)
 
-All take --data <plugin data folder>; begin, plan and end take --session <session id>. After plan, only
+All take --data <plugin data folder>; begin, plan and end take --session <session id>, next may. After plan, only
 local files are read: the run state <data>/run/EPIC-n.json, the subagents' reports
 (implement/TKT-n.report.json), the reviewer's files (implement/TKT-n.review.md) and the claims
 (claims/<session>.json) that say which subagent works on which ticket.
@@ -335,6 +336,10 @@ def known(state, text):
 
 def next_step(args):
     state = load_run(args.data, epic_number(args.epic))
+    if args.session and args.session != state["session"]:
+        # the claims that tie a subagent to its ticket are saved under the session that planned
+        raise Stop("This run was planned in another session. Run /sdlc:run EPIC-%d again."
+                   % state["epic"])
     reports, reviews = {}, {}
     for name, ticket in state["tickets"].items():
         report = load_report(args.data, ticket["number"])
@@ -416,6 +421,8 @@ def arguments(argv):
             command.add_argument("choice", choices=CHOICES)
         if name in ("begin", "plan", "end"):
             command.add_argument("--session", required=True)
+        if name == "next":
+            command.add_argument("--session")  # the conductor's own: a change of session is refused
     return parser.parse_args(argv)
 
 
