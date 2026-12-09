@@ -718,7 +718,31 @@ class Report(ImplementHarness):
         self.assertEqual(report["to_file"], ["retry loop has no jitter", "importer logs the token"])
 
     def test_report_needs_a_started_ticket(self):
-        self.stops(self.report("RESULT: RESUME\n"), "not been started")
+        for result in ("DONE", "RESUME", "REVIEW"):
+            self.stops(self.report("RESULT: %s\n" % result), "not been started")
+        self.stops(self.report("RESULT: STOP\nSTOP: why\n"), "not been started")
+        self.assertFalse((self.data / "implement" / "TKT-12.report.json").exists())
+
+    def test_report_refused_needs_no_state_but_needs_the_message(self):
+        # a first-time refusal by `start` leaves no ticket state behind
+        self.stops(self.report("RESULT: REFUSED\n"), "STOP:")
+        self.assertFalse((self.data / "implement" / "TKT-12.report.json").exists())
+        self.ok(self.report("RESULT: REFUSED\nSTOP: TKT-12 is Backlog, not Ready.\n"))
+        report = self.saved()
+        self.assertEqual(report["result"], "REFUSED")
+        self.assertEqual(report["stop"], "TKT-12 is Backlog, not Ready.")
+        for name in ("status", "pr"):
+            self.assertIsNone(report[name])
+        self.assertEqual((report["checks"], report["notes"]), ([], []))
+
+    def test_report_refused_with_state_still_needs_the_message(self):
+        self.started()
+        self.stops(self.report("RESULT: REFUSED\n"), "STOP:")
+        self.ok(self.report("RESULT: REFUSED\nSTOP: Notion cannot be read.\n"))
+        self.assertEqual(self.saved()["stop"], "Notion cannot be read.")
+
+    def test_report_refused_without_state_or_ticket_refuses(self):
+        self.stops(self.report("RESULT: REFUSED\nSTOP: x\n", session=SESSION), "ticket")
 
     def test_report_finds_the_ticket_in_the_open_run(self):
         self.started()  # the run is open: begin saved the ticket in its details

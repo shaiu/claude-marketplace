@@ -692,8 +692,6 @@ def report_lines(text):
 def report(args):
     number = report_ticket(args.data, args.session)
     state = load_state(args.data, number)
-    if state is None:
-        raise Stop("TKT-%d has not been started on this machine." % number)
     found = report_lines(sys.stdin.read())
     result = found["RESULT"][0].upper() if len(found["RESULT"]) == 1 else None
     if result not in RESULTS:
@@ -703,6 +701,13 @@ def report(args):
     if result == "STOP" and not stop:
         raise Stop("RESULT: STOP needs a line \"STOP: <the problem; amend, split or send back; "
                    "your recommendation>\".")
+    if result == "REFUSED" and not stop:
+        raise Stop("RESULT: REFUSED needs a line \"STOP: <the refusal's message, word for word>\".")
+    if state is None:
+        # `start` refusing the first time leaves no state; only that report can do without it
+        if result != "REFUSED":
+            raise Stop("TKT-%d has not been started on this machine." % number)
+        state = {}
     if result == "DONE" and not state.get("pr"):
         raise Stop("RESULT: DONE needs a pull request, and TKT-%d has none. Run the finish step."
                    % number)
@@ -721,6 +726,7 @@ def report(args):
         "to_file": [line for line in found["TO FILE"] if line], "at": time.time_ns(),
     }
     path = state_path(args.data, number).with_name("TKT-%d.report.json" % number)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # no state yet after a first refusal
     replies._save(path, record)
     return {"reported": record["ticket"], "result": result}
 
