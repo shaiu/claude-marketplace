@@ -7,6 +7,7 @@ This version has six skills:
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
 - `/sdlc:implement` works one Ready ticket to an open pull request, in its own worktree.
+- `/sdlc:implement --factory` (for a routine, with nobody at the keyboard) picks the lowest-Order eligible Ready ticket in the repository, claims it with a run token in a `Run` text property on the Tickets database, and works it to a pull request. On any stop it sets the ticket to Refined, clears `Run` and adds one comment; it never sets Ready.
 - `/sdlc:refine` refines an epic page, or completes a Backlog ticket's brief and moves it to Refined.
 - `/sdlc:plan` plans one refined epic: the spec and plan as one pull request, then the tickets in Notion.
 - `/sdlc:run` runs an epic's Ready tickets in parallel, each in a background subagent, to open pull requests.

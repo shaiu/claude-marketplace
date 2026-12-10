@@ -1,7 +1,7 @@
 {
   "name": "sdlc",
   "description": "Take work from a Notion epic to merged code, with Notion as the ticket system. Skills: /sdlc:sync brings ticket statuses and the epic page up to date from GitHub; /sdlc:ticket files a Backlog ticket from the middle of a session; /sdlc:implement works one Ready ticket to an open pull request; /sdlc:refine refines an epic, or completes a Backlog ticket's brief; /sdlc:plan writes an epic's spec and plan as a pull request and creates its tickets; /sdlc:run runs an epic's Ready tickets in parallel in background subagents.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "Shai Ungar"
   },

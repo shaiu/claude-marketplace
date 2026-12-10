@@ -2,6 +2,12 @@
 """Work one ticket to an open pull request for /sdlc:implement. Notion is read through the hook.
 
     implement.py begin TKT-n --phase start|amend|finish   open a run; prints the reads to make
+    implement.py begin --phase pick     factory mode: open a run to choose one Ready ticket
+    implement.py pick     choose it: lowest Order of the eligible tickets (none: exit 0, no change)
+    implement.py begin TKT-n --phase claim, then claim   print the In progress + Run token write;
+                          `check` then backs off ("backed_off") if Run holds another token
+    implement.py begin TKT-n --phase abandon, then abandon   a stop after the claim: print the
+                          Refined + empty Run write and the one Notion comment (STOP and TO FILE on stdin)
     implement.py start    gate the ticket, make its worktree, print the In progress write
     implement.py amend    a change to the ticket, agreed by the user, on stdin as "What: ..." and "Why: ..."
     implement.py verify TKT-n   run the checks (commands on stdin) at the worktree's commit
@@ -26,6 +32,7 @@ import os
 import re
 import subprocess
 import sys
+import secrets
 import tempfile
 import time
 from datetime import date, datetime, timezone
@@ -47,6 +54,8 @@ CHECK_TIMEOUT = 30 * 60
 TAIL_LINES = 30
 TAIL_CHARS = 3000
 MOST_SUMMARY = 3000
+CLAIM_WAIT = 5  # seconds between the claim's write and the re-read of the ticket
+TO_FILE = re.compile(r"^\s*TO FILE:\s*(.+?)\s*$", re.IGNORECASE)
 
 
 # --- small helpers -----------------------------------------------------------
@@ -201,6 +210,40 @@ def save_state(data, state):
     replies._save(path, state)
 
 
+def claim_path(data, number):
+    return state_path(data, number).with_name("TKT-%d.claim.json" % number)
+
+
+def load_claim(data, number):
+    """What factory mode picked: {"number", "url", "token"}. It exists from `pick` until the
+    claim is lost or the ticket is handed back."""
+    path = claim_path(data, number)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def unlink_claim(data, number):
+    try:
+        claim_path(data, number).unlink()
+    except OSError:
+        pass
+
+
+def agent_task(row, here):
+    """A row of the tickets view that an agent may work in the repository `here` (lower case):
+    a Task owned by Agent whose Repo is this one. /sdlc:run and factory mode share it."""
+    return (row.get("Type") == "Task" and single(row.get("Owner")) == "Agent"
+            and str(row.get("Repo") or "").lower() == here)
+
+
+def order_key(row):
+    """Lowest Order first, then lowest Ticket ID; a ticket with no Order comes after all that have one."""
+    try:
+        order = float(row.get("Order"))
+    except (TypeError, ValueError):
+        order = None
+    return (order is None, order or 0, replies._number(row.get("Ticket ID")) or 0)
+
+
 # --- where the session is ----------------------------------------------------
 
 def main_checkout():
@@ -223,9 +266,21 @@ def origin_repo(root):
 def begin(args):
     os.chdir(main_checkout())  # the config of the main checkout, also from inside a worktree
     config = load_config()
+    if args.phase == "pick":
+        replies.begin(args.data, args.session, config, "implement", {"factory": True, "phase": "pick"})
+        return {"phase": "pick", "read": [
+            'Query the tickets view (mode "view", page_size 100, with no property filter, so every '
+            'property comes back): %s' % config["notion"]["ticketsView"]]}
+    if not args.ticket:
+        raise Stop("Name one ticket: implement.py begin TKT-n --phase %s" % args.phase)
     number = ticket_number(args.ticket)
     state = load_state(args.data, number)
-    if args.phase != "start" and state is None:
+    claim = load_claim(args.data, number)
+    if args.phase in ("claim", "abandon"):
+        if claim is None and (args.phase == "claim" or state is None):
+            raise Stop("TKT-%d was not picked or started on this machine. Run `implement.py begin "
+                       "--phase pick` and `pick` first." % number)
+    elif args.phase != "start" and state is None:
         raise Stop("TKT-%d has not been started on this machine. Run /sdlc:implement TKT-%d first."
                    % (number, number))
     replies.begin(args.data, args.session, config, "implement",
@@ -237,7 +292,7 @@ def begin(args):
                 % (", ".join(NEEDED["epics"]), config["notion"]["epicsView"]),
                 "Then fetch the page of TKT-%d: its URL is in the tickets view's result." % number]
     else:
-        read = ["Fetch the ticket page: %s" % state["url"]]
+        read = ["Fetch the ticket page: %s" % (state or claim)["url"]]
     return {"ticket": "TKT-%d" % number, "phase": args.phase, "read": read}
 
 
@@ -254,6 +309,82 @@ def fetched_ticket(saved, url):
     if found is None:
         raise Need(["Fetch the ticket page: %s" % url])
     return found
+
+
+# --- factory: pick, claim, abandon -------------------------------------------
+
+def pick(args):
+    """Choose the ticket a factory run works: Ready, a Task owned by Agent, in this repository, every
+    dependency Done, from any epic. Nothing is written when there is none."""
+    saved = replies.Replies(args.data, args.session, "implement")
+    if saved.details.get("phase") != "pick":
+        raise Stop("The run open in this session is not a pick. Run `implement.py begin --phase "
+                   "pick` first.")
+    rows = saved.view("tickets", 0)
+    here = (origin_repo(main_checkout()) or "").lower()
+    by_id = {page_id(r["url"]): r for r in rows}
+    eligible = []
+    for row in rows:
+        if row.get("Status") != "Ready" or not agent_task(row, here):
+            continue
+        # a dependency that is not in the view cannot be shown Done
+        if any((by_id.get(page_id(url)) or {}).get("Status") != "Done"
+               for url in relation(row.get("Depends on"))):
+            continue
+        eligible.append(row)
+    if not eligible:
+        return {"picked": None, "reason": "No Ready Task owned by Agent in %s has every dependency "
+                                           "Done." % (here or "this repository")}
+    row = min(eligible, key=order_key)
+    number = replies._number(row.get("Ticket ID"))
+    url = row["url"].split("?")[0]
+    path = claim_path(args.data, number)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    replies._save(path, {"number": number, "url": url, "token": secrets.token_hex(8)})
+    return {"picked": "TKT-%d" % number, "url": url}
+
+
+def claim(args):
+    """Print the write that claims the picked ticket. `check` then reads the ticket again."""
+    saved, number = opened(args, "claim")
+    picked = load_claim(args.data, number)
+    properties, _ = fetched_ticket(saved, picked["url"])
+    status = str(properties.get("Status") or "")
+    if status != "Ready":
+        unlink_claim(args.data, number)
+        raise Stop("TKT-%d is %s, not Ready. Nothing was claimed." % (number, status or "without a status"))
+    saved.save("expect", {"Status": "In progress", "Run": picked["token"]})
+    return {"ticket": "TKT-%d" % number,
+            "update": {"url": picked["url"], "set": {"Status": "In progress", "Run": picked["token"]}},
+            "wait_seconds": CLAIM_WAIT}
+
+
+def abandon(args):
+    """A factory run stopped after the claim: print the write that hands the ticket back to Refined
+    (never Ready) with Run cleared, and the one comment that says why."""
+    saved, number = opened(args, "abandon")
+    state, picked = load_state(args.data, number), load_claim(args.data, number)
+    url = (state or picked)["url"]
+    properties, _ = fetched_ticket(saved, url)
+    status = str(properties.get("Status") or "")
+    if status != "In progress":
+        raise Stop("TKT-%d is %s, not In progress, so there is nothing to hand back." % (number, status))
+    found = report_lines(sys.stdin.read())
+    stop = " ".join(" ".join(found["STOP"]).split())
+    if not stop:
+        raise Stop("Give a line \"STOP: <the problem; amend, split or send back; your recommendation>\" "
+                   "on stdin.")
+    to_file = [line for line in found["TO FILE"] if line]
+    no_secrets(stop, *to_file)
+    text = "sdlc factory run stopped on TKT-%d at %s.\n\nSTOP: %s" % (number, now(), stop)
+    if to_file:
+        text += "\n\nTO FILE:\n" + "\n".join("- " + line for line in to_file)
+    text += "\n\nThe ticket is back in Refined; nobody has set it Ready again."
+    saved.save("expect", {"Status": "Refined", "Run": ""})
+    # the claim file stays until `check` has read the ticket back: it holds the ticket's URL
+    return {"ticket": "TKT-%d" % number,
+            "update": {"url": url, "set": {"Status": "Refined", "Run": None}},
+            "comment": {"url": url, "text": text}}
 
 
 # --- start -------------------------------------------------------------------
@@ -292,7 +423,15 @@ def start(args):
     owner = single(properties.get("Owner"))
     if owner != "Agent":
         raise Stop("%s is owned by %s, not Agent." % (name, owner or "nobody"))
-    allowed = ("Ready", "In progress") if state else ("Ready",)
+    picked = load_claim(args.data, number)
+    claimed = False
+    if picked and not state and status == "In progress":
+        # a factory run that claimed this ticket: it must still hold the claim
+        if str(properties.get("Run") or "").strip() != picked["token"]:
+            raise Stop("%s is held by another run, not this one (its Run is not this run's token). "
+                       "Back off; change nothing." % name)
+        claimed = True
+    allowed = ("Ready", "In progress") if state or claimed else ("Ready",)
     if status not in allowed:
         raise Stop("%s is %s, not Ready." % (name, status or "without a status"))
 
@@ -519,7 +658,7 @@ def clean_up(worktree, notes):
 
 # --- finish ------------------------------------------------------------------
 
-def pr_body(state, summary, changed):
+def pr_body(state, summary, changed, to_file=()):
     lines = ["## Brief, as read from Notion",
              "Read at %s from TKT-%d (%s). Notion has no review gate, so this is the brief the "
              "work was done against." % (state["read_at"], state["number"], state["url"]),
@@ -533,7 +672,11 @@ def pr_body(state, summary, changed):
     if flat(first or "") != flat(latest or ""):
         lines += ["## Acceptance changed", "When work started, Accepted when said:", "",
                   first or "(nothing)", "", "It now says what the brief above shows.", ""]
-    lines += ["## What was done", summary, "", "## Verification",
+    lines += ["## What was done", summary, ""]
+    if to_file:
+        lines += ["## To file", "New work found along the way, left for a ticket:"]
+        lines += ["- " + line for line in to_file] + [""]
+    lines += ["## Verification",
               "At commit `%s` (%s):" % (state["verify"]["commit"][:12], state["verify"]["at"])]
     for result in state["verify"]["results"]:
         start = result.get("at_start")
@@ -564,7 +707,9 @@ def finish(args):
         if status != "In progress":
             raise Stop("TKT-%d is %s, not In progress. Someone changed it; ask the user."
                        % (number, status or "without a status"))
-        summary = sys.stdin.read().strip()
+        text = sys.stdin.read()
+        to_file = [m.group(1) for m in map(TO_FILE.match, text.splitlines()) if m]
+        summary = "\n".join(l for l in text.splitlines() if not TO_FILE.match(l)).strip()
         if not summary:
             raise Stop("Give a short account of what was done on stdin.")
         if len(summary) > MOST_SUMMARY:
@@ -591,13 +736,13 @@ def finish(args):
                        "again.")
         if not checked["passed"]:
             raise Stop("The last checks did not pass. Fix the code, or stop and report.")
-        no_secrets(summary, *(r["tail"] for r in checked["results"]))
+        no_secrets(summary, *to_file, *(r["tail"] for r in checked["results"]))
 
         changed = flat("\n".join(content)) != flat(state["brief"])
         if changed:
             notes.append("The brief changed in Notion after it was read; the pull request says so.")
         title = state["title"] if not hold else "HOLD until %s: %s" % (hold, state["title"])
-        body = pr_body(state, summary, changed)
+        body = pr_body(state, summary, changed, to_file)
 
         git(worktree, "push", "-q", "-u", "origin", state["branch"])
         existing = json.loads(gh("pr", "list", "-R", state["repo"], "--head", state["branch"],
@@ -624,7 +769,8 @@ def finish(args):
                 raise Stop("gh did not print the pull request's URL:\n%s" % out.strip())
             url, draft = links[-1], bool(hold)
         target = "Held" if hold else "In review"
-        state.update(pr=url, draft=draft, target=target, summary=summary, notes=notes)
+        state.update(pr=url, draft=draft, target=target, summary=summary, notes=notes,
+                     to_file=to_file)
         save_state(args.data, state)
 
     saved.save("expect", {"Status": target, "PR": state["pr"]})
@@ -647,8 +793,16 @@ def check(args):
         raise Stop("No write to Notion was saved in this run. If you made one, Claude Code must "
                    "be restarted after installing or updating the plugin, and hooks must be allowed.")
     state = load_state(args.data, number)
-    properties, content = fetched_ticket(saved, state["url"])
+    properties, content = fetched_ticket(saved, (state or load_claim(args.data, number))["url"])
     problems = []
+    if phase == "claim":
+        held = str(properties.get("Run") or "").strip()
+        if held and held != expect["Run"]:
+            # another run wrote its token after ours: it owns the ticket, and this run changes nothing more
+            unlink_claim(args.data, number)
+            return {"verified": False, "backed_off": True,
+                    "problems": ["Run holds another run's token: TKT-%d was claimed by someone else. "
+                                 "Back off and change nothing." % number]}
     if phase == "amend":
         if flat(expect["line"]) not in flat("\n".join(content)):
             problems.append("the Changes line is not on the ticket")
@@ -662,6 +816,8 @@ def check(args):
         for name, wanted in expect.items():
             if str(properties.get(name) or "") != wanted:
                 problems.append('%s is "%s", not "%s"' % (name, properties.get(name) or "", wanted))
+    if phase == "abandon" and not problems:
+        unlink_claim(args.data, number)
     return {"verified": not problems, "problems": problems}
 
 
@@ -748,13 +904,16 @@ def report(args):
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="implement.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("begin", "start", "amend", "verify", "finish", "check", "end", "report"):
+    for name in ("begin", "start", "amend", "verify", "finish", "check", "end", "report", "pick",
+                 "claim", "abandon"):
         command = commands.add_parser(name)
         command.add_argument("--data", required=True)
-        if name in ("begin", "verify"):
+        if name == "verify":
             command.add_argument("ticket")
         if name == "begin":
-            command.add_argument("--phase", required=True, choices=("start", "amend", "finish"))
+            command.add_argument("ticket", nargs="?")
+            command.add_argument("--phase", required=True,
+                                 choices=("start", "amend", "finish", "pick", "claim", "abandon"))
         command.add_argument("--session", required=name != "verify")
     return parser.parse_args(argv)
 
@@ -769,7 +928,8 @@ def main(argv):
             result = {"ended": True}
         else:
             result = {"begin": begin, "start": start, "amend": amend, "verify": verify,
-                      "finish": finish, "check": check, "report": report}[args.command](args)
+                      "finish": finish, "check": check, "report": report, "pick": pick,
+                      "claim": claim, "abandon": abandon}[args.command](args)
     except Need as need:
         print(json.dumps({"need": need.reads}, ensure_ascii=False))
         return 3

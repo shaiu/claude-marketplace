@@ -31,7 +31,7 @@ import time
 from pathlib import Path
 
 import replies
-from implement import ticket_number, load_state, main_checkout, origin_repo, single, state_path
+from implement import agent_task, ticket_number, load_state, main_checkout, origin_repo, single, state_path
 from plan import epic_number
 from replies import Need, Stop, page_id, relation
 from sync_plan import load_config
@@ -293,8 +293,7 @@ def plan(args):
     for row in sorted(views["tickets"], key=lambda r: replies._number(r.get("Ticket ID")) or 0):
         name = "TKT-%s" % replies._number(row.get("Ticket ID"))
         belongs = epic_id in map(page_id, relation(row.get("Epic"))) or page_id(row["url"]) in listed
-        if not belongs or row.get("Type") != "Task" or single(row.get("Owner")) != "Agent" \
-                or str(row.get("Repo") or "").lower() != here:
+        if not belongs or not agent_task(row, here):
             continue
         number_ = replies._number(row.get("Ticket ID"))
         resume = row.get("Status") == "In progress" and load_state(args.data, number_) is not None

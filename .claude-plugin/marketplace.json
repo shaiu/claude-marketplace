@@ -12,6 +12,7 @@
     {
       "name": "sdlc",
       "description": "Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.",
+      "version": "0.3.0",
       "source": "./plugins/sdlc"
     }
   ]
