@@ -1,0 +1,30 @@
+name: plugin version bumped
+on:
+  pull_request:
+    paths: ["plugins/**"]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Each changed plugin has a new version
+        run: |
+          # `claude plugin update` compares only the version string. A change
+          # shipped under the old version never reaches installed copies.
+          base="origin/${{ github.base_ref }}"
+          fail=0
+          for p in $(git diff --name-only "$base"...HEAD -- plugins | cut -d/ -f2 | sort -u); do
+            f="plugins/$p/.claude-plugin/plugin.json"
+            [ -f "$f" ] || continue
+            new=$(jq -r .version "$f")
+            old=$(git show "$base:$f" 2>/dev/null | jq -r .version 2>/dev/null || echo none)
+            if [ "$new" = "$old" ]; then
+              echo "::error file=$f::plugins/$p changed but version is still $new. Bump it, or 'claude plugin update' will keep the old copy."
+              fail=1
+            else
+              echo "$p: $old -> $new"
+            fi
+          done
+          exit $fail
