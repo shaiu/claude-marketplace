@@ -64,6 +64,7 @@ Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the re
 - `risk` (optional, default `false`): turn on Risk for `/sdlc:run`. Add the `Risk` and `Risk reason` properties to the tickets database first.
 - `maxParallel` (optional, default `3`, from 1 to 10): how many implementers `/sdlc:run` runs at once.
 - `contextCeiling` (optional, default `150000`, at least `50000`): the context size, in tokens, at which an implementer stops, reports `RESUME` and hands over to a fresh one.
+- `explainer` (optional, default `false`): after a verified refine, `/sdlc:refine` publishes a read-only explainer page of the epic or ticket, as a claude.ai artifact, and gives its link. It costs about 10–15K output tokens a page.
 
 Without a valid config the skill stops.
 
@@ -134,6 +135,7 @@ It reads first: the epic or ticket in Notion, then the repository's `CLAUDE.md`,
 - **`Done when`** and **a split into a new epic** change only after you type `yes <code>`, using the code that refine shows you. A hook records that reply (only whether it names the code, not its text), so Claude cannot approve the change for you. The change is logged as a dated line under `## Changes` on the epic. A `Done when` that changes any other way fails the check.
 - **A ticket** must be a Backlog `Task` under one open epic, and in this repository. It gets the brief: `Goal`, `Epic done when` (copied from the epic by the script), `Accepted when`, `Out of scope`, `Start from`, `Merging`, `Read first`. The brief goes above the text the ticket was filed with. The ticket's `Status` becomes `Refined`, `Owner` becomes `Agent`, and it gets a `Key` unique in its epic. It also gets `Repo` if that is empty, and `Acceptance` if the database has that field.
 - Paths named under `What already exists`, `Start from` and `Read first` must exist in the repository.
+- **With `explainer` on**, a verified refine also publishes an explainer page. `refine.py check` prints the only facts the page may use, read from the page it just verified. Refining the same epic or ticket again republishes the same page, so the link stays the same. In a session with no artifact tool, this step is skipped without a word.
 
 ## What plan does
 

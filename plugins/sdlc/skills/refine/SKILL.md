@@ -118,7 +118,19 @@ Show the user `show` word for word, and stop. The change is made only if the use
 5. Fetch the page again. If a new epic was created, fetch it too. Then run `refine.py check <run>`. On exit 3, make the reads and run it again.
 6. `refine.py end <run>`.
 
-## 5. Report
+## 5. Explainer page
 
-- If `verified` is true, say what was written. Give the epic or ticket ID and, for a split, the new epic from `created`. For a ticket, say it is now Refined, and that `/sdlc:sync` moves it to Ready once its dependencies are Done.
+Do this only if `check` said `verified: true` and printed an `explainer` block. Without the block, skip this step: the explainer is off, or the check failed.
+
+1. Find the tool that publishes an artifact page. Its name ends in `publish_version`, and it may need loading with a tool search. If there is none, skip this step silently: say nothing about it, and never write a local file instead. Follow that tool's own guidance for writing a page.
+2. Lay out the facts in `explainer` as one read-only page. Use only those facts, plus the decisions and reasons the user gave in this session. Make no other claims, and mark anything you inferred as inferred. The page has no forms or inputs and writes nothing to Notion.
+   - **Ticket:** its goal; where it sits in its epic (the epic's sections and `tickets`); the mechanism, as a diagram; the decisions made in refinement, with their reasons; `Accepted when` as a checklist, split into tests and manual proof; the steps only a person can do; out of scope; the epic's ticket track, from `tickets`.
+   - **Epic:** its problem, wanted outcome and `done_when`; its tickets, from `tickets`; and its open questions.
+3. If `slug` is set, call the artifact tool `get_artifact` with that slug for its version and read mode, then republish to it with that version as the base version (and the read mode as the sharing state if it is not `owner`). If `slug` is null, or the republish fails because the page is gone, create a new page.
+4. `refine.py published <EPIC-n|TKT-n> --slug <the page's slug> <run>`, so the next refine republishes the same page.
+5. If publishing fails, say so in one line in the report and go on. The refine itself is done.
+
+## 6. Report
+
+- If `verified` is true, say what was written. Give the epic or ticket ID and, for a split, the new epic from `created`. For a ticket, say it is now Refined, and that `/sdlc:sync` moves it to Ready once its dependencies are Done. If step 5 published a page, give its link.
 - If `verified` is not true, show each item in `problems` and stop. Do not fix the page by hand.

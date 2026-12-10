@@ -623,6 +623,121 @@ class TicketRefine(RefineHarness):
         self.assertIn("Retries never back off.", problems)
 
 
+# --- the explainer page: facts printed by check, a slug kept per target -------
+
+REFINE_SKILL = PLUGIN / "skills" / "refine" / "SKILL.md"
+
+
+class Explainer(RefineHarness):
+    def opt_in(self):
+        self.write_config(dict(CONFIG, explainer=True))
+
+    def epic_checked(self, tickets_view=True):
+        self.ok(self.drafted([]))
+        self.write()
+        self.fetch_epic_page(epic_block())
+        if tickets_view:
+            self.query("tickets", [self.ticket_row(), ticket(99, Epic=json.dumps([page(5)]))])
+        return self.ok(self.refine("check"))
+
+    def ticket_checked(self, verified=True):
+        self.ok(self.ticket_drafted())
+        self.write(TICKET)
+        self.write(TICKET, "update_properties")
+        sections = dict(TICKET_SECTIONS, **{"Epic done when": {
+            "text": DONE_WHEN, "inferred": "nothing; copied from EPIC-3"}})
+        lines = block(sections, ["Goal", "Epic done when", "Accepted when", "Out of scope",
+                                 "Start from", "Merging", "Read first"]) + FILED
+        properties = dict(self.ticket_row(Status="Refined" if verified else "Backlog", Key="backoff"),
+                          Owner="Agent",
+                          Acceptance="<code>python3 -m unittest tests.test_retry</code> passes.")
+        properties.pop("url")
+        self.hook(FETCH, {"id": TICKET}, page_reply(TICKET, CONFIG["notion"]["tickets"],
+                                                   properties, lines))
+        return self.ok(self.refine("check"))
+
+    def test_off_by_default_no_block(self):
+        result = self.epic_checked(tickets_view=False)
+        self.assertEqual(result, {"verified": True, "problems": []})
+
+    def test_epic_write_phase_without_explainer_asks_no_tickets_view(self):
+        self.gathered()
+        read = " ".join(self.ok(self.refine("begin", "EPIC-3", "--phase", "write"))["read"])
+        self.assertNotIn(CONFIG["notion"]["ticketsView"], read)
+
+    def test_epic_block(self):
+        self.opt_in()
+        self.gathered()
+        read = " ".join(self.ok(self.refine("begin", "EPIC-3", "--phase", "write"))["read"])
+        self.assertIn(CONFIG["notion"]["ticketsView"], read)
+        self.fetch_epic_page([])
+        self.ok(self.refine("draft", stdin=md(EPIC_SECTIONS)))
+        self.write()
+        self.fetch_epic_page(epic_block())
+        self.assertIn("tickets view", self.needs(self.refine("check")))
+        self.query("tickets", [self.ticket_row(), ticket(99, Epic=json.dumps([page(5)]))])
+        result = self.ok(self.refine("check"))
+        self.assertTrue(result["verified"])
+        page_facts = result["explainer"]
+        self.assertEqual(page_facts["target"], "EPIC-3")
+        self.assertEqual(page_facts["kind"], "epic")
+        self.assertEqual(page_facts["title"], "Retry imports")
+        self.assertEqual(page_facts["done_when"], DONE_WHEN)
+        self.assertEqual(page_facts["sections"]["Wanted outcome"],
+                         {"text": "Imports finish without a 429.", "inferred": "nothing"})
+        self.assertEqual(page_facts["sections"]["What already exists"]["text"],
+                         "- `src/importer.py` has a retry loop with no backoff.")
+        self.assertEqual(page_facts["tickets"], [
+            {"id": "TKT-%d" % TKT, "title": "Retry backoff", "status": "Backlog", "key": ""}])
+        self.assertIsNone(page_facts["slug"])
+        self.assertNotIn("epic", page_facts)
+
+    def test_ticket_block(self):
+        self.opt_in()
+        result = self.ticket_checked()
+        self.assertTrue(result["verified"], result)
+        page_facts = result["explainer"]
+        self.assertEqual(page_facts["target"], "TKT-%d" % TKT)
+        self.assertEqual(page_facts["kind"], "ticket")
+        self.assertEqual(page_facts["sections"]["Goal"]["text"], "Back off between retries.")
+        self.assertEqual(page_facts["done_when"], DONE_WHEN)
+        self.assertEqual(page_facts["epic"]["id"], "EPIC-3")
+        self.assertEqual(page_facts["epic"]["title"], "Retry imports")
+        # the view was read before the write; the ticket's own row shows what check verified
+        self.assertEqual(page_facts["tickets"], [
+            {"id": "TKT-%d" % TKT, "title": "Retry backoff", "status": "Refined", "key": "backoff"}])
+
+    def test_unverified_prints_no_block(self):
+        self.opt_in()
+        result = self.ticket_checked(verified=False)
+        self.assertFalse(result["verified"])
+        self.assertNotIn("explainer", result)
+
+    def test_published_slug_is_kept_across_a_reread(self):
+        self.opt_in()
+        self.ticket_checked()
+        self.ok(self.refine("end"))
+        self.assertEqual(self.ok(self.refine("published", "TKT-%d" % TKT, "--slug", "abc123XYZ")),
+                         {"target": "TKT-%d" % TKT, "slug": "abc123XYZ"})
+        self.assertEqual(self.ticket_checked()["explainer"]["slug"], "abc123XYZ")
+
+    def test_published_refuses_bad_slug_and_unread_target(self):
+        self.stops(self.refine("published", "TKT-%d" % TKT, "--slug", "abc123XYZ"),
+                   "has not been read")
+        self.opt_in()
+        self.ticket_checked()
+        self.stops(self.refine("published", "TKT-%d" % TKT, "--slug", "../a b"), "slug")
+
+    def test_skill_has_the_explainer_step(self):
+        text = REFINE_SKILL.read_text(encoding="utf-8")
+        steps = [l for l in text.splitlines() if re.match(r"## \d\. ", l)]
+        self.assertEqual(steps[-3:], ["## 4. Write", "## 5. Explainer page", "## 6. Report"])
+        step = text.split("## 5. Explainer page")[1].split("## 6. Report")[0]
+        for word in ("`explainer`", "publish_version", "get_artifact", "refine.py published",
+                     "silently", "verified"):
+            self.assertIn(word, step)
+
+
 # --- the hooks ---------------------------------------------------------------
 
 class Hooks(RefineHarness):

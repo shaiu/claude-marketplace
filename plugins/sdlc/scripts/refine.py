@@ -5,7 +5,9 @@
     refine.py gather    gate the epic or ticket, keep a snapshot, say where to read in the repo
     refine.py propose EPIC-n --kind done_when|split   the change on stdin; prints a code to approve
     refine.py draft [--key K]   the sections on stdin as markdown; prints the exact Notion writes
-    refine.py check     compare the page, fetched again, with the writes just made
+    refine.py check     compare the page, fetched again, with the writes just made; when verified
+                        and "explainer" is on, also print the facts the explainer page may use
+    refine.py published EPIC-n|TKT-n --slug S   keep the explainer page's slug, to republish it
     refine.py end       close the run; the snapshot stays for the write phase
 
 All take --data <plugin data folder> and --session <session id>.
@@ -45,6 +47,7 @@ CLOSED = ("Done", "Dropped")
 MOST_SECTION = 4000
 MOST_TITLE = 100
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+SLUG = re.compile(r"[A-Za-z0-9_-]{6,64}")
 
 
 # --- small helpers -----------------------------------------------------------
@@ -385,6 +388,8 @@ def begin(args):
                  "the page of its epic (in the ticket's Epic field)." % number])
     elif kind == "epic":
         read = ["Fetch the epic page: %s" % state["url"]]
+        if config.get("explainer"):
+            read.append(view_read(config, "tickets"))
     else:
         read = [view_read(config, "tickets"), "Fetch the ticket page: %s" % state["url"],
                 "Fetch the epic page: %s" % state["epic_url"]]
@@ -426,6 +431,8 @@ def gather_epic(args, saved, number):
              "done_when": unlink(properties.get("Done when") or ""), "repo": repo,
              "read_at": time.time_ns(),
              "proposals": [p for p in old.get("proposals", []) if p.get("applied")]}
+    if old.get("explainer_slug"):
+        state["explainer_slug"] = old["explainer_slug"]
     save_state(args.data, state)
     present = [heading(l) for l in content if heading(l) in EPIC_HEADINGS]
     return {
@@ -479,6 +486,9 @@ def gather_ticket(args, saved, number):
     repo, root = ticket_repo(name, properties, saved.config)
     state = {"kind": "ticket", "number": number, "url": url, "epic": epic, "epic_url": epic_url,
              "title": str(properties.get("Ticket") or ""), "repo": repo, "read_at": time.time_ns()}
+    old = load_state(args.data, "ticket", number) or {}
+    if old.get("explainer_slug"):
+        state["explainer_slug"] = old["explainer_slug"]
     save_state(args.data, state)
     keys = sorted({str(r.get("Key") or "").strip() for r in got["tickets"]
                    if page_id(r["url"]) != page_id(url) and str(r.get("Key") or "").strip()
@@ -735,6 +745,12 @@ def check(args):
                 wanted.append("Fetch the new epic page: %s" % url)
             else:
                 created.append(new)
+    explaining = bool(saved.config.get("explainer"))
+    if explaining:
+        try:
+            saved.view("tickets", 0)
+        except Need as need:
+            wanted += need.reads
     if wanted:
         raise Need(wanted)
     properties, content = page
@@ -778,7 +794,84 @@ def check(args):
                 else str(properties.get(name) or "")
             if as_written(got) != as_written(value):
                 problems.append('%s is "%s", not "%s"' % (name, got, value))
+    if explaining and not problems:
+        result["explainer"] = explainer(saved, state, properties, content)
     return dict({"verified": not problems, "problems": problems}, **result)
+
+
+# --- the explainer page: only facts from the verified page --------------------
+
+def sections_on(content, names):
+    """The refined sections as they read on the page: Notion's markup made plain, line by line."""
+    found = region(content, names)
+    if found is None:
+        return {}
+    out, current = {}, None
+    for line in content[found[0]:found[1]]:
+        name = heading(line)
+        if name is not None:
+            current = out[name] = []
+        elif TRAILER_SEEN.match(flat(line)):
+            break
+        elif current is not None:
+            current += [as_written(part) for part in re.split(r"<br\s*/?>", line)
+                        if as_written(part)]
+    sections = {}
+    for name, lines in out.items():
+        inferred = None
+        if lines and lines[-1].startswith("Inferred:"):
+            inferred = lines.pop()[len("Inferred:"):].strip()
+        sections[name] = {"text": "\n".join(lines), "inferred": inferred}
+    return sections
+
+
+def explainer(saved, state, properties, content):
+    kind = state["kind"]
+    epic_url = state["url"] if kind == "epic" else state["epic_url"]
+    tickets = []
+    for row in saved.view("tickets", 0):
+        if page_id(epic_url) not in map(page_id, relation(row.get("Epic"))):
+            continue
+        number = replies._number(row.get("Ticket ID"))
+        status, key = single(row.get("Status")), str(row.get("Key") or "")
+        if kind == "ticket" and page_id(row["url"]) == page_id(state["url"]):
+            # the view was read before the write: show what check just verified
+            status, key = single(properties.get("Status")), str(properties.get("Key") or "")
+        tickets.append({"id": "TKT-%s" % number, "title": str(row.get("Ticket") or ""),
+                        "status": status, "key": key, "_n": number or 0})
+    tickets.sort(key=lambda t: t.pop("_n"))
+    facts = {"target": label(kind, state["number"]), "kind": kind, "url": state["url"],
+             "title": str(properties.get("Epic" if kind == "epic" else "Ticket") or ""),
+             "sections": sections_on(content, EPIC_HEADINGS if kind == "epic" else BRIEF_HEADINGS)}
+    if kind == "epic":
+        facts["done_when"] = as_written(unlink(properties.get("Done when") or ""))
+    else:
+        # a ticket's refine never writes its epic, so the fetch made for draft still holds
+        epic_props, epic_content = saved.page("epics", epic_url, since=0)
+        try:
+            epic_sections = sections_on(epic_content, EPIC_HEADINGS)
+        except Stop:  # the epic page is untidy; its sections are left out, not guessed
+            epic_sections = {}
+        facts["done_when"] = as_written(unlink(epic_props.get("Done when") or ""))
+        facts["epic"] = {"id": "EPIC-%d" % state["epic"], "url": epic_url,
+                         "title": str(epic_props.get("Epic") or ""), "sections": epic_sections}
+    facts["tickets"] = tickets
+    facts["slug"] = state.get("explainer_slug")
+    return facts
+
+
+def published(args):
+    kind, number = target(args.target)
+    state = load_state(args.data, kind, number)
+    if state is None:
+        raise Stop("%s has not been read on this machine, so it has no explainer page."
+                   % label(kind, number))
+    if not SLUG.fullmatch(args.slug or ""):
+        raise Stop("--slug must be the artifact's slug (letters, digits, - and _), not %r."
+                   % args.slug)
+    state["explainer_slug"] = args.slug
+    save_state(args.data, state)
+    return {"target": label(kind, number), "slug": args.slug}
 
 
 def region_ok(content, names):
@@ -794,12 +887,14 @@ def region_ok(content, names):
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="refine.py")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("begin", "gather", "propose", "draft", "check", "end"):
+    for name in ("begin", "gather", "propose", "draft", "check", "published", "end"):
         command = commands.add_parser(name)
         command.add_argument("--data", required=True)
         command.add_argument("--session", required=True)
-        if name in ("begin", "propose"):
+        if name in ("begin", "propose", "published"):
             command.add_argument("target")
+        if name == "published":
+            command.add_argument("--slug", required=True)
         if name == "propose":
             command.add_argument("--kind", required=True, choices=("done_when", "split"))
         if name == "draft":
@@ -821,7 +916,7 @@ def main(argv):
             result = {"ended": True}
         else:
             result = {"begin": begin, "gather": gather, "propose": propose, "draft": draft,
-                      "check": check}[args.command](args)
+                      "check": check, "published": published}[args.command](args)
     except Need as need:
         print(json.dumps({"need": need.reads}, ensure_ascii=False))
         return 3

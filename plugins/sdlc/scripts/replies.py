@@ -360,10 +360,12 @@ class Replies:
         path = self.folder / ("%s.json" % name)
         return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
 
-    def page(self, which, url):
-        """A fetched page as (properties, content lines), or None if not fetched since the write."""
+    def page(self, which, url, since=None):
+        """A fetched page as (properties, content lines), or None if not fetched since the write
+        (or since `since`, for a page this run does not write)."""
         wanted = page_id(url)
-        found = [r for r in self._recent("page", which, self.after_write) if r["page"] == wanted]
+        after = self.after_write if since is None else since
+        found = [r for r in self._recent("page", which, after) if r["page"] == wanted]
         if not found:
             return None
         reply = found[-1]["reply"]
