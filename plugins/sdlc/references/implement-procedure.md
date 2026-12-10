@@ -122,3 +122,25 @@ Only if `/sdlc:run` dispatched you. Everything above holds, with these differenc
 - **New work.** Do not file it. Add a `TO FILE:` line for it to your report, and carry on.
 - **High risk (`sdlc-implementer-high`).** After verify passes, report `RESULT: REVIEW` and stop. When the conductor's message says to read `implement/TKT-n.review.md` in the plugin data folder (a fresh agent with phase `review-fix` finds the same sentence at the end of its dispatch prompt, with the path): fix every `must-fix` finding, verify again, finish, and list every finding you did not fix in the finish summary. Then report `RESULT: DONE`.
 - **On the ceiling message.** A message beginning `sdlc: context ceiling reached` means your context is full. Commit your work, run `implement.py end <run>`, report `RESULT: RESUME`, and stop. A fresh agent carries on from the worktree.
+
+## 8. Factory mode: no user, no ticket named
+
+Only if the prompt is `--factory` with no ticket id (a routine). Nobody is at the keyboard: **never ask**, and follow section 7's stop-and-report rules for every stop. Sections 2 to 5 hold once the ticket is claimed. Run every command as written above, one at a time, and answer a Need (exit 3) the same way.
+
+1. **Pick.** `implement.py begin --phase pick <run>`, make the read it lists, then `implement.py pick <run>`. It considers only tickets that are Ready, a Task, owned by Agent, in this repository, with every dependency Done, from any epic. It takes the lowest Order, then the lowest Ticket ID; a ticket with no Order comes last. If `picked` is null, run `implement.py end <run>`, say that nothing was eligible, and stop: change nothing in Notion or git. Tickets with a Hold until are eligible; they open as a draft PR as usual.
+2. **Claim.** `implement.py begin TKT-n --phase claim <run>`, fetch the page it lists, then `implement.py claim <run>`. Make the one `update-page` call on its `update.url`, setting exactly `set` (Status In progress and a run token in `Run`). Wait `wait_seconds`, fetch the ticket page again, and run `implement.py check <run>`. If it says `backed_off: true`, another run holds the ticket: run `implement.py end <run>` and stop. Change nothing more, and do not abandon.
+3. **Work.** Run section 1 (`begin --phase start`, `start`) and sections 2 to 5 for the ticket. The claim is the only In progress write; `start` finds the ticket already In progress and still holding your token.
+4. **Success.** Section 5 opens the PR on the ticket's Branch in its Repo and sets In review (Held when there is a hold). Put every `TO FILE:` line in the finish summary; they go into the PR body. Report as section 7 says.
+5. **Any stop after the claim** (drift, a refused gate, a failing verify, a Notion or git error): do not leave the ticket In progress.
+   1. `implement.py begin TKT-n --phase abandon <run>`, then fetch the page it lists.
+   2. Pass the stop and any new work on stdin:
+      ```bash
+      implement.py abandon <run> <<'SDLC_STOP'
+      STOP: <the problem; amend, split or send back; your recommendation>
+      TO FILE: <one line for each piece of new work, if any>
+      SDLC_STOP
+      ```
+   3. Make the `update-page` call it prints (Status Refined, `Run` cleared), then add the one comment it prints with the Notion comment tool.
+   4. `implement.py end <run>`, then report `RESULT: STOP` as in section 7.
+
+A stop sets the ticket to Refined, never Ready: only a person sets Ready again. Interactive `/sdlc:implement TKT-n` and `/sdlc:run` do not use this section.

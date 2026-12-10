@@ -370,7 +370,7 @@ def abandon(args):
     if status != "In progress":
         raise Stop("TKT-%d is %s, not In progress, so there is nothing to hand back." % (number, status))
     found = report_lines(sys.stdin.read())
-    stop = " ".join(line for line in found["STOP"] if line)
+    stop = " ".join(" ".join(found["STOP"]).split())
     if not stop:
         raise Stop("Give a line \"STOP: <the problem; amend, split or send back; your recommendation>\" "
                    "on stdin.")
@@ -381,7 +381,7 @@ def abandon(args):
         text += "\n\nTO FILE:\n" + "\n".join("- " + line for line in to_file)
     text += "\n\nThe ticket is back in Refined; nobody has set it Ready again."
     saved.save("expect", {"Status": "Refined", "Run": ""})
-    unlink_claim(args.data, number)
+    # the claim file stays until `check` has read the ticket back: it holds the ticket's URL
     return {"ticket": "TKT-%d" % number,
             "update": {"url": url, "set": {"Status": "Refined", "Run": None}},
             "comment": {"url": url, "text": text}}
@@ -816,6 +816,8 @@ def check(args):
         for name, wanted in expect.items():
             if str(properties.get(name) or "") != wanted:
                 problems.append('%s is "%s", not "%s"' % (name, properties.get(name) or "", wanted))
+    if phase == "abandon" and not problems:
+        unlink_claim(args.data, number)
     return {"verified": not problems, "problems": problems}
 
 

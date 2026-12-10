@@ -853,14 +853,14 @@ class Factory(ImplementHarness):
             self.agent_row(51, Order=1, Type="Runbook step"),
             ticket(52, Owner="Shai", Order=1),
             self.agent_row(53, Order=1, Repo="owner/other"),
-            self.agent_row(54, Order=1, Depends_on=depends(60)),
+            self.agent_row(54, Order=1, Depends_on=json.dumps([page(60)])),
             self.agent_row(55, Order=9),
             ticket(60, status="In review", Owner="Agent", Order=0),
         ]
         self.assertEqual(self.pick(*rows)["picked"], "TKT-55")
 
     def test_a_done_dependency_does_not_block(self):
-        found = self.pick(self.agent_row(54, Order=1, Depends_on=depends(60)),
+        found = self.pick(self.agent_row(54, Order=1, Depends_on=json.dumps([page(60)])),
                           ticket(60, status="Done", Owner="Agent"))
         self.assertEqual(found["picked"], "TKT-54")
 
@@ -969,11 +969,11 @@ class Factory(ImplementHarness):
         self.assertIn("TKT-13 is In review", stop["comment"]["text"])
         self.assertIn("Fix the retry docs", stop["comment"]["text"])
         self.assertNotEqual(stop["update"]["set"]["Status"], "Ready")
-        self.assertFalse((self.data / "implement" / "TKT-12.claim.json").exists())
         # the write lands: the check confirms Refined and an empty Run
         self.write()
         self.fetch(self.row(Status="Refined"), Run="")
         self.assertEqual(self.ok(self.implement("check")), {"verified": True, "problems": []})
+        self.assertFalse((self.data / "implement" / "TKT-12.claim.json").exists())
 
     def test_the_stop_path_after_work_has_started(self):
         token = self.claimed()
