@@ -31,12 +31,22 @@ name=$(jq -r .name "$file")
 
 # Prints the id of the repository's own ruleset named $name, or nothing.
 # Fails when there is more than one: apply and check would not know which to use.
+# Callers run it as `id=$(find_id) || ...`, where `set -e` does not apply, so
+# every failure here returns 1 explicitly. A failed listing must never read as
+# "no ruleset": apply would then create a duplicate.
 find_id() {
   local list ids
-  list=$(gh api "repos/$repo/rulesets?includes_parents=false&per_page=100")
-  ids=$(jq -r --arg n "$name" \
-    '[.[] | select(.name == $n and (.source_type // "Repository") == "Repository") | .id | tostring] | join(" ")' \
-    <<<"$list")
+  list=$(gh api "repos/$repo/rulesets?includes_parents=false&per_page=100") || {
+    echo "ruleset: cannot list rulesets of $repo (gh api failed): $list" >&2
+    return 1
+  }
+  ids=$(jq -r --arg n "$name" '
+    if type != "array" then error("not a list of rulesets") else . end
+    | [.[] | select(.name == $n and (.source_type // "Repository") == "Repository") | .id | tostring]
+    | join(" ")' <<<"$list") || {
+    echo "ruleset: cannot list rulesets of $repo (unexpected reply): $list" >&2
+    return 1
+  }
   case $ids in
     *" "*)
       echo "ruleset: $repo has several rulesets named \"$name\" (ids $ids). Delete all but one in the repository settings." >&2
@@ -86,8 +96,14 @@ check() {
     echo "ruleset: $repo has no ruleset named \"$name\". Run: $0 apply $repo" >&2
     return 1
   fi
-  live=$(gh api "repos/$repo/rulesets/$id")
-  problems=$(jq -r --slurpfile want "$file" "$DIFF" <<<"$live")
+  live=$(gh api "repos/$repo/rulesets/$id") || {
+    echo "ruleset: cannot read ruleset $id of $repo (gh api failed): $live" >&2
+    return 1
+  }
+  problems=$(jq -r --slurpfile want "$file" "$DIFF" <<<"$live") || {
+    echo "ruleset: cannot compare ruleset $id of $repo with $file" >&2
+    return 1
+  }
   if [ -n "$problems" ]; then
     echo "ruleset: $repo ruleset \"$name\" (id $id) differs from $file:" >&2
     sed 's/^/  - /' <<<"$problems" >&2

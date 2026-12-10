@@ -44,6 +44,10 @@ m = re.fullmatch(r"repos/[^/]+/[^/]+/rulesets(?:/(\\d+))?", path.split("?")[0])
 if not m:
     sys.exit("fake gh: unknown path " + path)
 rulesets = state["rulesets"]
+if method == "GET" and state.get("fail") == ("get_one" if m.group(1) else "list"):
+    # gh api prints the error body to stdout and exits 1, as on bad auth or a 5xx.
+    print(json.dumps({"message": "Bad credentials", "status": "401"}))
+    sys.exit(1)
 if method == "GET" and m.group(1) is None:
     print(json.dumps([{"id": r["id"], "name": r["name"], "source_type": "Repository",
                        "enforcement": r.get("enforcement")} for r in rulesets]))
@@ -86,8 +90,8 @@ class RulesetScript(unittest.TestCase):
         self.log = self.tmp / "log.jsonl"
         self.log.touch()
 
-    def run_script(self, *args, rulesets=()):
-        self.state.write_text(json.dumps({"rulesets": list(rulesets)}), encoding="utf-8")
+    def run_script(self, *args, rulesets=(), fail=None):
+        self.state.write_text(json.dumps({"rulesets": list(rulesets), "fail": fail}), encoding="utf-8")
         env = dict(os.environ, FAKE_GH_STATE=str(self.state), FAKE_GH_LOG=str(self.log),
                    PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}")
         return subprocess.run(["bash", str(SCRIPT), *args], env=env, cwd=self.tmp,
@@ -182,6 +186,30 @@ class RulesetScript(unittest.TestCase):
         self.run_script("apply", REPO, rulesets=[live_copy(enforcement="disabled")])
         writes = [c for c in self.calls() if "--input" in c]
         self.assertEqual(writes, [["api", "-X", "PUT", f"repos/{REPO}/rulesets/42", "--input", str(RULESET)]])
+
+    def test_apply_exit_status_is_the_check(self):
+        self.assertEqual(self.run_script("apply", REPO, rulesets=[live_copy()]).returncode, 0)
+        self.assertNotEqual(
+            self.run_script("apply", REPO, rulesets=[live_copy(enforcement="disabled")]).returncode, 0)
+
+    # gh failing must never read as "no ruleset": apply would create a duplicate
+
+    def test_apply_writes_nothing_when_listing_fails(self):
+        r = self.run_script("apply", REPO, rulesets=[live_copy()], fail="list")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual([c for c in self.calls() if "--input" in c], [])
+        self.assertIn("cannot list rulesets", r.stdout + r.stderr)
+
+    def test_check_reports_listing_failure(self):
+        r = self.run_script("check", REPO, rulesets=[live_copy()], fail="list")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot list rulesets", r.stdout + r.stderr)
+        self.assertNotIn("no ruleset", r.stdout + r.stderr)
+
+    def test_check_reports_read_failure(self):
+        r = self.run_script("check", REPO, rulesets=[live_copy()], fail="get_one")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("cannot read ruleset", r.stdout + r.stderr)
 
     def test_usage_errors(self):
         self.assertNotEqual(self.run_script("check").returncode, 0)
