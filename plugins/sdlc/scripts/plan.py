@@ -53,6 +53,8 @@ RUNBOOK_FIELDS = ("goal", "steps", "check")
 # these follow the last heading, so they are not open questions
 MARKED = re.compile(r"/sdlc:[a-z]+\b.*\d{4}-\d{2}-\d{2}|\d{4}-\d{2}-\d{2}.*/sdlc:[a-z]+\b")
 FEWEST, MOST = 3, 8
+RISKS = ("Normal", "High")
+LONGEST_RISK_REASON = 200
 LONGEST_TITLE = 30
 RESERVED_KEY = "plan"
 TICKET_FIELDS = NEEDED["tickets"] + ("Owner",)
@@ -310,7 +312,7 @@ def gate(args):
         "epic": "EPIC-%d" % number, "title": state["title"], "url": url, "done_when": done_when,
         "repo": repo, "worktree": str(worktree), "branch": branch, "resumed": resumed,
         "spec": spec, "plan": plan, "proposal_file": str(proposal_file), "repos": [r["name"] for r in config["repos"]],
-        "runbook_owner": config.get("runbookOwner"),
+        "runbook_owner": config.get("runbookOwner"), "risk": bool(config.get("risk")),
         "existing_tickets": [{"ticket": tkt(r), "title": r.get("Ticket"), "key": r.get("Key") or "",
                               "status": r.get("Status")} for r in existing],
         "approved": bool(state.get("approved")), "pr": state.get("pr"),
@@ -399,9 +401,10 @@ def validate(proposal, state, config):
         hold = str(given.get("hold_until") or "").strip() or None
         if hold and kind != "Task":
             problems.append("%s: only a Task can wait on a hold" % name)
+        risk, risk_reason = risk_problems(given, name, kind, config, problems)
         tickets.append({"key": key, "title": title, "type": kind, "repo": listed.get(
             repo.lower(), repo), "depends_on": [str(d).strip() for d in depends],
-            "hold_until": hold, "fields": texts})
+            "hold_until": hold, "fields": texts, "risk": risk, "risk_reason": risk_reason})
     if problems:
         raise Stop("The proposal has problems:\n- " + "\n- ".join(problems))
 
@@ -430,7 +433,7 @@ def validate(proposal, state, config):
             if held is None or held["type"] != "Runbook step":
                 problems.append("%s: hold_until must be the key of a proposed runbook step, not %s"
                                 % (t["key"], t["hold_until"]))
-        no_secrets(t["title"], *t["fields"].values())
+        no_secrets(t["title"], t.get("risk_reason"), *t["fields"].values())
     if not problems:
         cycle = find_cycle(tickets)
         if cycle:
@@ -438,6 +441,36 @@ def validate(proposal, state, config):
     if problems:
         raise Stop("The proposal has problems:\n- " + "\n- ".join(problems))
     return tickets
+
+
+def risk_problems(given, name, kind, config, problems):
+    """The ticket's (risk, risk_reason); what is wrong with them goes into `problems`."""
+    risk = given.get("risk")
+    reason = str(given.get("risk_reason") or "").strip()
+    if not config.get("risk"):
+        if risk is not None or reason:
+            problems.append('%s: risk is off in .claude/sdlc.json; leave out risk and '
+                            'risk_reason' % name)
+        return None, None
+    if kind != "Task":
+        if risk is not None or reason:
+            problems.append("%s: a runbook step has no risk" % name)
+        return None, None
+    if risk not in RISKS:
+        problems.append('%s: risk must be Normal or High, not "%s"' % (name, risk or ""))
+    elif risk == "Normal":
+        if reason:
+            problems.append("%s: risk_reason goes only with High" % name)
+    elif not reason:
+        problems.append("%s: High needs a risk_reason, one line saying why" % name)
+    elif "\n" in reason or "\r" in reason:
+        problems.append("%s: risk_reason must be one line" % name)
+    elif ESCAPE.search(reason):
+        problems.append("%s: risk_reason: %s" % (name, ESCAPE_HELP))
+    elif len(reason) > LONGEST_RISK_REASON:
+        problems.append("%s: risk_reason is %d characters; at most %d"
+                        % (name, len(reason), LONGEST_RISK_REASON))
+    return (risk if risk in RISKS else None), (reason or None)
 
 
 def find_cycle(tickets):
@@ -521,14 +554,16 @@ def file_problems(state, tickets, spec, plan):
 
 
 def table(tickets, config):
-    lines = ["| Key | Title | Type | Owner | Repo | Status | Depends on | Hold until |",
-             "|---|---|---|---|---|---|---|---|"]
+    risk = bool(config.get("risk"))
+    lines = ["| Key | Title | Type | Owner | Repo | Status | Depends on | Hold until |"
+             + (" Risk |" if risk else ""), "|---" * (9 if risk else 8) + "|"]
     for t in tickets:
-        lines.append("| `%s` | %s | %s | %s | %s | %s | %s | %s |" % (
+        lines.append("| `%s` | %s | %s | %s | %s | %s | %s | %s |%s" % (
             t["key"], t["title"].replace("|", "/"), t["type"], owner(t, config), t["repo"],
             "Ready" if not t["depends_on"] else "Refined (until its dependencies are Done)",
             ", ".join("`%s`" % d for d in t["depends_on"]) or "-",
-            "`%s`" % t["hold_until"] if t["hold_until"] else "-"))
+            "`%s`" % t["hold_until"] if t["hold_until"] else "-",
+            " %s |" % (t.get("risk") or "-") if risk else ""))
     return "\n".join(lines)
 
 
@@ -685,6 +720,11 @@ def properties(ticket, state, config):
              "Key": ticket["key"], "Repo": ticket["repo"], "Epic": [state["url"]]}
     if ticket["type"] == "Task":
         found["Branch"] = "epic-%d/%s" % (state["epic"], ticket["key"])
+    if config.get("risk"):  # off since the proposal was approved: write nothing
+        if ticket.get("risk"):
+            found["Risk"] = ticket["risk"]
+        if ticket.get("risk_reason"):
+            found["Risk reason"] = ticket["risk_reason"]
     return found
 
 
@@ -891,6 +931,7 @@ def check(args):
     by_number = {replies._number(r.get("Ticket ID")): r for r in rows}
     links = wanted_links(state, found, by_number)
     wanted, made = [], []
+    risk_fields = ("Risk", "Risk reason") if config.get("risk") else ()
     for t in state["proposal"]:
         row = found[t["key"].lower()][0]
         url = row["url"].split("?")[0]
@@ -901,7 +942,7 @@ def check(args):
         have, content = page
         name = "%s (%s)" % (tkt(row), t["key"])
         sent = properties(t, state, config)
-        for field in ("Ticket", "Type", "Owner", "Key", "Repo", "Branch"):
+        for field in ("Ticket", "Type", "Owner", "Key", "Repo", "Branch") + risk_fields:
             want = str(sent.get(field) or "")
             if plain(have.get(field)) != want and not (
                     field == "Owner" and replies.relation(have.get(field)) == [want]):

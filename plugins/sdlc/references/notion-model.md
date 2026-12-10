@@ -28,6 +28,8 @@ The plugin does not create them. Field names, status names and option values mus
 | Hold until | text | What must happen before this merges |
 | Depends on | relation to Tickets | Two-way, shown as `Blocks` on the other side |
 | Owner | select | `Agent`, or a person. `/sdlc:implement` works only tickets owned by `Agent` |
+| Risk | select | `Normal` or `High`. Optional; switched on by `"risk": true` in the config. `/sdlc:plan` proposes it for each Task. A ticket with none counts as `Normal` |
+| Risk reason | text | Optional, with `Risk`. One line saying why a ticket is `High` |
 
 A fuller workflow also uses `Order` and `Acceptance`. No skill reads them yet. `/sdlc:ticket` leaves them and `Owner` empty; `/sdlc:refine` sets `Owner` to `Agent`, and fills `Acceptance` if the field exists.
 

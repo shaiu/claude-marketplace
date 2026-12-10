@@ -10,7 +10,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from test_sync_plan import APP, CONFIG, FETCH, SESSION, UPDATE, Harness, page, page_reply
+from test_sync_plan import TIMEOUT, APP, CONFIG, FETCH, SESSION, UPDATE, Harness, page, page_reply
 
 PLUGIN = Path(__file__).resolve().parent.parent
 TICKET = PLUGIN / "scripts" / "ticket.py"
@@ -27,19 +27,19 @@ class TicketHarness(Harness):
     def setUp(self):
         super().setUp()
         git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t"]
-        subprocess.run(git[:3] + ["init", "-q", "-b", "feature/retry"], check=True)
+        subprocess.run(git[:3] + ["init", "-q", "-b", "feature/retry"], check=True, timeout=TIMEOUT)
         subprocess.run(git[:3] + ["remote", "add", "origin", "git@github.com:Owner/App.git"],
-                       check=True)
-        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "start"], check=True)
+                       check=True, timeout=TIMEOUT)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "start"], check=True, timeout=TIMEOUT)
 
     def checkout(self, branch):
-        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", branch], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", branch], check=True, timeout=TIMEOUT)
 
     def ticket(self, command, stdin="", *args):
         return subprocess.run(
             [sys.executable, str(TICKET), command, *args, "--data", str(self.data),
              "--session", SESSION],
-            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
 
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -131,7 +131,7 @@ class Begin(TicketHarness):
 
     def test_a_repo_the_config_does_not_list_is_named_but_not_set(self):
         subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "origin",
-                        "https://github.com/someone/else.git"], check=True)
+                        "https://github.com/someone/else.git"], check=True, timeout=TIMEOUT)
         start = self.open()
         self.assertIsNone(start["repo"])
         self.assertEqual(start["remote"], "someone/else")
@@ -227,7 +227,7 @@ class Draft(TicketHarness):
 
     def test_a_repo_not_in_the_config_is_written_in_the_body_only(self):
         subprocess.run(["git", "-C", str(self.repo), "remote", "set-url", "origin",
-                        "https://github.com/someone/else"], check=True)
+                        "https://github.com/someone/else"], check=True, timeout=TIMEOUT)
         self.open()
         payload = self.draft()
         self.assertNotIn("Repo", payload["pages"][0]["properties"])
@@ -366,7 +366,7 @@ class Runs(TicketHarness):
         self.open()
         result = subprocess.run(
             [sys.executable, str(SYNC), "plan", "3", "--data", str(self.data), "--session", SESSION],
-            capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
         self.assertEqual(result.returncode, 2)
         self.assertIn("sync", result.stderr)
         self.begin()  # a sync run in the same session replaces the ticket run

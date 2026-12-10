@@ -5,12 +5,13 @@ Run: python3 -m unittest discover -s plugins/sdlc/tests
 """
 
 import json
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-from test_sync_plan import APP, CONFIG, EPIC, FETCH, SESSION, UPDATE, Harness, epic_row, page, \
+from test_sync_plan import TIMEOUT, APP, CONFIG, EPIC, FETCH, SESSION, UPDATE, Harness, epic_row, page, \
     page_reply, ticket
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -68,7 +69,7 @@ sys.stderr.write("unexpected gh call\n"); sys.exit(1)
 
 def git(*args, cwd):
     done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
-                          cwd=str(cwd), capture_output=True, encoding="utf-8")
+                          cwd=str(cwd), capture_output=True, encoding="utf-8", timeout=TIMEOUT)
     assert done.returncode == 0, done.stderr
     return done.stdout.strip()
 
@@ -109,7 +110,7 @@ class ImplementHarness(Harness):
             [sys.executable, str(IMPLEMENT), command, *args, "--data", str(self.data),
              "--session", SESSION],
             input=stdin, capture_output=True, encoding="utf-8", cwd=str(cwd or self.repo),
-            env=self.env)
+            env=self.env, timeout=TIMEOUT)
 
     def ok(self, result):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -161,7 +162,7 @@ class ImplementHarness(Harness):
     def verify(self, worktree, commands="python3 retry.py\n"):
         return subprocess.run(
             [sys.executable, str(IMPLEMENT), "verify", "TKT-%d" % TKT, "--data", str(self.data)],
-            input=commands, capture_output=True, encoding="utf-8", cwd=str(worktree), env=self.env)
+            input=commands, capture_output=True, encoding="utf-8", cwd=str(worktree), env=self.env, timeout=TIMEOUT)
 
     def finishing(self, status="In progress", **fetched):
         self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "finish"))
@@ -175,7 +176,41 @@ class ImplementHarness(Harness):
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
 
 
+GIT_PROBE = r'''#!/usr/bin/env python3
+import fcntl, os, sys
+args = sys.argv[1:]
+if "fetch" in args or ("worktree" in args and "add" in args):
+    try:
+        fd = os.open(os.environ["PROBE_FOLDER"], os.O_RDONLY)
+    except OSError:
+        seen = "no folder"
+    else:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen = "free"
+        except BlockingIOError:
+            seen = "locked"
+    with open(os.environ["PROBE_LOG"], "a") as log:
+        log.write("%s %s\n" % ("fetch" if "fetch" in args else "worktree add", seen))
+os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"]] + args)
+'''
+
+
 class Start(ImplementHarness):
+    def test_the_fetch_and_the_worktree_are_made_under_a_lock(self):
+        # parallel starts share one checkout; two fetches at once can fail on the ref lock
+        probe_dir = self.root / "probe"
+        probe_dir.mkdir()
+        (probe_dir / "git").write_text(GIT_PROBE)
+        (probe_dir / "git").chmod(0o755)
+        log = self.root / "probe.log"
+        real = subprocess.run(["which", "git"], capture_output=True, encoding="utf-8",
+                              timeout=TIMEOUT).stdout.strip()
+        self.env = dict(self.env, PATH="%s%s%s" % (probe_dir, os.pathsep, self.env["PATH"]),
+                        REAL_GIT=real, PROBE_LOG=str(log), PROBE_FOLDER=str(self.data / "implement"))
+        self.started()
+        self.assertEqual(log.read_text().splitlines(), ["fetch locked", "worktree add locked"])
+
     def test_reads_views_then_the_ticket_page(self):
         begun = self.ok(self.implement("begin", "TKT-12", "--phase", "start"))
         self.assertEqual(len(begun["read"]), 3)
@@ -630,6 +665,147 @@ class Amend(ImplementHarness):
         self.fetch(self.row(Status="In progress"))
         self.stops(self.implement("amend", stdin=json.dumps({"what": "x", "why": "y"})),
                    "two lines")
+
+
+class Report(ImplementHarness):
+    """implement.py report: the subagent's last step; it saves implement/TKT-n.report.json."""
+
+    def report(self, stdin, session=SESSION + "--TKT-%d" % TKT):
+        return subprocess.run(
+            [sys.executable, str(IMPLEMENT), "report", "--data", str(self.data), "--session", session],
+            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
+
+    def saved(self):
+        path = self.data / "implement" / ("TKT-%d.report.json" % TKT)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def finished(self):
+        worktree = self.committed(self.started())
+        self.ok(self.verify(worktree))
+        self.ok(self.finishing())
+        return worktree
+
+    def test_report_done_carries_pr_and_checks(self):
+        self.finished()
+        self.assertEqual(self.ok(self.report("RESULT: DONE\n")), {"reported": "TKT-12", "result": "DONE"})
+        report = self.saved()
+        self.assertEqual(report["ticket"], "TKT-12")
+        self.assertEqual(report["result"], "DONE")
+        self.assertEqual(report["status"], "In review")
+        self.assertEqual(report["pr"], PR_URL)
+        self.assertEqual(report["checks"], [{"command": "python3 retry.py", "exit": 0}])
+        self.assertEqual(report["notes"], [])
+        self.assertIsNone(report["stop"])
+        self.assertEqual(report["to_file"], [])
+        self.assertIsInstance(report["at"], int)
+
+    def test_the_notes_of_finish_reach_the_report(self):
+        worktree = self.committed(self.started())
+        self.ok(self.verify(worktree))
+        (worktree / "scratch.txt").write_text("x\n")  # untracked: finish notes it
+        self.ok(self.finishing())
+        self.ok(self.report("RESULT: DONE\n"))
+        self.assertTrue(any("scratch.txt" in note for note in self.saved()["notes"]))
+
+    def test_report_stop_needs_reason(self):
+        self.started()
+        self.stops(self.report("RESULT: STOP\n"), "STOP:")
+        self.assertFalse((self.data / "implement" / "TKT-12.report.json").exists())
+        self.ok(self.report("RESULT: STOP\nSTOP: the brief names a file that is gone; amend\n"))
+        report = self.saved()
+        self.assertEqual(report["result"], "STOP")
+        self.assertEqual(report["stop"], "the brief names a file that is gone; amend")
+        self.assertIsNone(report["pr"])
+        self.assertEqual(report["checks"], [])
+
+    def test_report_keeps_a_stop_wrapped_over_several_lines(self):
+        self.started()
+        self.ok(self.report("RESULT: STOP\nSTOP: the brief names a file that is gone;\n"
+                            "amend the ticket to name `fetch.py`;\n  my recommendation: amend\n"))
+        self.assertEqual(self.saved()["stop"], "the brief names a file that is gone;\n"
+                         "amend the ticket to name `fetch.py`;\nmy recommendation: amend")
+
+    def test_report_keeps_a_to_file_wrapped_over_several_lines(self):
+        self.started()
+        self.ok(self.report("RESULT: RESUME\nTO FILE: retry loop has no jitter,\nso it hammers the API\n"
+                            "TO FILE: importer logs the token\n\nstray words after a blank line\n"))
+        self.assertEqual(self.saved()["to_file"], [
+            "retry loop has no jitter,\nso it hammers the API", "importer logs the token"])
+        self.assertEqual(self.saved()["result"], "RESUME")
+
+    def test_report_ignores_lines_after_result(self):
+        self.started()
+        self.ok(self.report("RESULT: RESUME\nthe agent chats here\n"))
+        self.assertEqual(self.saved()["result"], "RESUME")
+
+    def test_report_review_needs_passing_verify(self):
+        worktree = self.committed(self.started())
+        self.stops(self.report("RESULT: REVIEW\n"), "verify")
+        self.ok(self.verify(worktree))
+        self.ok(self.report("RESULT: REVIEW\n"))
+        self.assertEqual(self.saved()["result"], "REVIEW")
+        (worktree / "more.py").write_text("x\n")
+        git("add", "-A", cwd=worktree)
+        git("commit", "-q", "-m", "more", cwd=worktree)
+        self.stops(self.report("RESULT: REVIEW\n"), "verify")
+
+    def test_report_review_needs_a_passing_verify_not_a_failed_one(self):
+        worktree = self.committed(self.started())
+        self.ok(self.verify(worktree, "false\n"))
+        self.stops(self.report("RESULT: REVIEW\n"), "verify")
+
+    def test_report_done_needs_a_pr(self):
+        self.started()
+        self.stops(self.report("RESULT: DONE\n"), "pull request")
+
+    def test_report_refuses_an_unknown_result(self):
+        self.started()
+        self.stops(self.report("RESULT: WIN\n"), "RESULT")
+        self.stops(self.report("STOP: why\n"), "RESULT")
+
+    def test_report_to_file_lines_kept(self):
+        self.started()
+        self.ok(self.report("RESULT: RESUME\nTO FILE: retry loop has no jitter\n"
+                            "TO FILE: importer logs the token\n"))
+        report = self.saved()
+        self.assertEqual(report["result"], "RESUME")
+        self.assertEqual(report["to_file"], ["retry loop has no jitter", "importer logs the token"])
+
+    def test_report_needs_a_started_ticket(self):
+        for result in ("DONE", "RESUME", "REVIEW"):
+            self.stops(self.report("RESULT: %s\n" % result), "not been started")
+        self.stops(self.report("RESULT: STOP\nSTOP: why\n"), "not been started")
+        self.assertFalse((self.data / "implement" / "TKT-12.report.json").exists())
+
+    def test_report_refused_needs_no_state_but_needs_the_message(self):
+        # a first-time refusal by `start` leaves no ticket state behind
+        self.stops(self.report("RESULT: REFUSED\n"), "STOP:")
+        self.assertFalse((self.data / "implement" / "TKT-12.report.json").exists())
+        self.ok(self.report("RESULT: REFUSED\nSTOP: TKT-12 is Backlog, not Ready.\n"))
+        report = self.saved()
+        self.assertEqual(report["result"], "REFUSED")
+        self.assertEqual(report["stop"], "TKT-12 is Backlog, not Ready.")
+        for name in ("status", "pr"):
+            self.assertIsNone(report[name])
+        self.assertEqual((report["checks"], report["notes"]), ([], []))
+
+    def test_report_refused_with_state_still_needs_the_message(self):
+        self.started()
+        self.stops(self.report("RESULT: REFUSED\n"), "STOP:")
+        self.ok(self.report("RESULT: REFUSED\nSTOP: Notion cannot be read.\n"))
+        self.assertEqual(self.saved()["stop"], "Notion cannot be read.")
+
+    def test_report_refused_without_state_or_ticket_refuses(self):
+        self.stops(self.report("RESULT: REFUSED\nSTOP: x\n", session=SESSION), "ticket")
+
+    def test_report_finds_the_ticket_in_the_open_run(self):
+        self.started()  # the run is open: begin saved the ticket in its details
+        self.ok(self.report("RESULT: RESUME\n", session=SESSION))
+        self.assertEqual(self.saved()["ticket"], "TKT-12")
+
+    def test_report_without_a_ticket_refuses(self):
+        self.stops(self.report("RESULT: RESUME\n", session=SESSION), "ticket")
 
 
 class Phases(ImplementHarness):

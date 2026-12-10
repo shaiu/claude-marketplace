@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from test_implement import ImplementHarness, git
-from test_sync_plan import CONFIG, EPIC, FETCH, SESSION, TODAY, UPDATE, epic_row, page, \
+from test_sync_plan import TIMEOUT, CONFIG, EPIC, FETCH, SESSION, TODAY, UPDATE, epic_row, page, \
     page_reply, ticket
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -120,7 +120,7 @@ class PlanHarness(ImplementHarness):
         extra = ["--session", SESSION] if session else []
         return subprocess.run(
             [sys.executable, str(PLAN), command, *args, "--data", str(self.data), *extra],
-            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env)
+            input=stdin, capture_output=True, encoding="utf-8", cwd=str(self.repo), env=self.env, timeout=TIMEOUT)
 
     # --- Notion, as the hook sees it ---
 
@@ -319,6 +319,110 @@ class Propose(PlanHarness):
     def test_fewer_than_three_tasks(self):
         proposal = {"tickets": PROPOSAL["tickets"][:2]}
         self.refused("2 agent tasks; a plan has at least 3", proposal)
+
+    # --- risk: optional, switched on by "risk" in the config ---
+
+    def risky(self, **given):
+        """The proposal with every task given a Risk; `given` changes one ticket by key."""
+        proposal = deepcopy(PROPOSAL)
+        for t in proposal["tickets"]:
+            if t["type"] == "Task":
+                t["risk"] = "Normal"
+            t.update(given.get(t["key"], {}))
+        return proposal
+
+    def risk_on(self):
+        config = dict(self.config, risk=True)
+        (self.repo / ".claude" / "sdlc.json").write_text(json.dumps(config))
+        self.config = config
+
+    def test_risk_required_when_on(self):
+        self.risk_on()
+        self.refused("backoff: risk must be Normal or High")
+        self.refused("limits: risk must be Normal or High",
+                     self.changed(1, risk="Medium"))
+        self.refused("flag: a runbook step has no risk",
+                     self.risky(flag={"risk": "Normal"}))
+        self.refused("backoff: risk_reason goes only with High",
+                     self.risky(backoff={"risk_reason": "A reason."}))
+
+    def test_high_needs_one_line_reason(self):
+        self.risk_on()
+        high = {"risk": "High"}
+        self.refused("backoff: High needs a risk_reason", self.risky(backoff=high))
+        self.refused("backoff: High needs a risk_reason",
+                     self.risky(backoff=dict(high, risk_reason="  ")))
+        self.refused("backoff: risk_reason must be one line",
+                     self.risky(backoff=dict(high, risk_reason="One.\nTwo.")))
+        self.refused("backoff: risk_reason is 201 characters",
+                     self.risky(backoff=dict(high, risk_reason="x" * 201)))
+        self.ok(self.propose(self.risky(backoff=dict(high, risk_reason="x" * 200))))
+
+    def test_risk_reason_is_checked_for_escapes_and_secrets(self):
+        self.risk_on()
+        high = {"risk": "High"}
+        self.refused("backoff: risk_reason: Escape sequences", self.risky(
+            backoff=dict(high, risk_reason="Changes the limit.\\u00a0Careful.")))
+        self.refused("secret", self.risky(
+            backoff=dict(high, risk_reason="Calls the API with token=abcdefghijklmnop.")))
+
+    def test_table_shows_risk_when_on(self):
+        self.risk_on()
+        self.ok(self.gated())
+        self.write_files()
+        proposed = self.ok(self.propose(self.risky(
+            limits={"risk": "High", "risk_reason": "Changes the rate limit."})))
+        lines = proposed["table"].splitlines()
+        self.assertTrue(lines[0].endswith("| Hold until | Risk |"), lines[0])
+        self.assertEqual(lines[1], "|---|---|---|---|---|---|---|---|---|")
+        self.assertTrue(lines[2].endswith("| - | - | Normal |"), lines[2])
+        self.assertTrue(lines[3].endswith("| `backoff` | - | High |"), lines[3])
+        self.assertTrue(lines[5].endswith("| - | - | - |"), lines[5])
+
+    def test_risk_refused_when_off(self):
+        self.refused("risk is off in .claude/sdlc.json", self.changed(0, risk="Normal"))
+        self.refused("risk is off in .claude/sdlc.json",
+                     self.changed(0, risk_reason="A reason."))
+        self.ok(self.gated())
+        self.write_files()
+        self.assertNotIn("Risk", self.ok(self.propose())["table"])
+
+    def test_the_gate_says_whether_risk_is_on(self):
+        self.assertIs(self.ok(self.gated())["risk"], False)
+
+    def test_the_gate_says_risk_is_on(self):
+        self.risk_on()
+        self.assertIs(self.ok(self.gated())["risk"], True)
+
+    def test_risk_written_to_ticket_properties(self):
+        self.risk_on()
+        high = {"risk": "High", "risk_reason": "Changes the rate limit."}
+        self.opened_with(self.risky(limits=high))
+        self.ok(self.plan("begin", "EPIC-3", "--phase", "create"))
+        self.query("tickets", [])
+        made = self.ok(self.plan("create"))
+        pages = {p["properties"]["Key"]: p["properties"] for p in made["create"]["pages"]}
+        self.assertEqual(pages["backoff"]["Risk"], "Normal")
+        self.assertNotIn("Risk reason", pages["backoff"])
+        self.assertEqual((pages["limits"]["Risk"], pages["limits"]["Risk reason"]),
+                         ("High", "Changes the rate limit."))
+        self.assertNotIn("Risk", pages["flag"])
+
+    def test_a_risk_switched_off_after_approval_is_not_written(self):
+        self.risk_on()
+        self.opened_with(self.risky())
+        (self.repo / ".claude" / "sdlc.json").write_text(json.dumps(self.config | {"risk": False}))
+        self.ok(self.plan("begin", "EPIC-3", "--phase", "create"))
+        self.query("tickets", [])
+        made = self.ok(self.plan("create"))
+        for page in made["create"]["pages"]:
+            self.assertNotIn("Risk", page["properties"])
+
+    def test_nothing_about_risk_is_written_when_off(self):
+        made = self.created()
+        for page in made.values():
+            self.assertNotIn("Risk", page["properties"])
+            self.assertNotIn("Risk reason", page["properties"])
 
     def test_a_file_name_in_a_title(self):
         self.refused("the title names a file", self.changed(0, title="Add greet.py"))
@@ -629,6 +733,24 @@ class Tickets(PlanHarness):
                       'production"', checked["problems"])
         self.assertIn("TKT-41 (backoff): the page body is not the brief that was approved",
                       checked["problems"])
+
+    def test_check_reports_a_risk_notion_does_not_hold(self):
+        config = dict(self.config, risk=True)
+        (self.repo / ".claude" / "sdlc.json").write_text(json.dumps(config))
+        proposal = deepcopy(PROPOSAL)
+        for t in proposal["tickets"]:
+            if t["type"] == "Task":
+                t["risk"] = "Normal"
+        proposal["tickets"][1].update(risk="High", risk_reason="Changes the rate limit.")
+        self.opened_with(proposal)
+        pages = self.created_now()
+        rows = [self.linked(k, Risk="Normal") for k in KEYS]
+        rows[3].pop("Risk")
+        checked = self.finished(pages, rows)
+        self.assertEqual(
+            [p for p in checked["problems"] if "Risk" in p],
+            ['TKT-42 (limits): Risk is "Normal", not "High"',
+             'TKT-42 (limits): Risk reason is "", not "Changes the rate limit."'])
 
     def test_check_names_a_ticket_created_twice(self):
         pages = self.created()

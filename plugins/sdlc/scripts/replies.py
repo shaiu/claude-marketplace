@@ -3,10 +3,12 @@
 
 Run as a PostToolUse hook, it saves the replies about the configured databases, and only while a
 run of /sdlc:sync, /sdlc:ticket, /sdlc:implement or /sdlc:refine is open for the session. Their scripts read them back.
+A subagent's replies go to the ticket run it claimed (claim.py), never to the session's own run.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -15,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+DEFAULT_CEILING = 150000  # context tokens, when the config sets no "contextCeiling"
 SECOND = 10 ** 9
 RUN_LASTS = 30 * 60 * SECOND  # after this the hook stops saving, even if nobody ended the run
 READ_LASTS = 15 * 60 * SECOND  # an older read is asked for again
@@ -86,9 +89,16 @@ def run_folder(data, session):
 def begin(data, session, config, command="sync", details=None):
     runs = run_folder(data, session).parent
     now = time.time_ns()
+    # only this exact run starts over; a ticket run (<session>--TKT-n) is left alone unless a day old
     for old in runs.glob("*"):
         if old.name == session or _started(old) < now - 24 * 3600 * SECOND:
             shutil.rmtree(old, ignore_errors=True)
+    for old in (Path(data) / "claims").glob("*.json*"):
+        try:
+            if old.stat().st_mtime_ns < now - 24 * 3600 * SECOND:
+                old.unlink()
+        except OSError:
+            pass
     folder = runs / session
     folder.mkdir(parents=True, mode=0o700)
     _save(folder / "run.json", {"started": now, "config": config, "command": command,
@@ -106,6 +116,82 @@ def _started(folder):
         return 0
 
 
+# --- which subagent works on which ticket run -------------------------------
+
+def claims_path(data, session):
+    """<data>/claims/<session>.json: {agent_id: {"folder": "<session>--TKT-n", "ceiling": N}},
+    written by the claim hook. The claim outlives the run folder, which `implement.py end` deletes,
+    so the ceiling is kept here. An older file holds the folder name alone as the value."""
+    run_folder(data, session)
+    return Path(data) / "claims" / ("%s.json" % session)
+
+
+def _claims(path):
+    try:
+        claims = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def claim_folder_name(value):
+    """The run folder name in a claims file's value, in either shape, or None."""
+    name = value.get("folder") if isinstance(value, dict) else value
+    return name if isinstance(name, str) else None
+
+
+def claim_ceiling(value):
+    """The context ceiling in a claims file's value, or None (an older claim has none)."""
+    ceiling = value.get("ceiling") if isinstance(value, dict) else None
+    return ceiling if isinstance(ceiling, int) and not isinstance(ceiling, bool) else None
+
+
+@contextlib.contextmanager
+def exclusive(folder):
+    """Hold an exclusive lock on the folder (made, 0o700, if missing) while the block runs, so
+    parallel processes take turns."""
+    import fcntl  # not needed by every importer
+
+    Path(folder).mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock = os.open(str(folder), os.O_RDONLY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(lock)
+
+
+def save_claim(data, session, agent_id, folder_name, ceiling=None):
+    """Record that the agent works on the run. Without a `ceiling` (the config could not be read)
+    the agent keeps the one it had for this run, or gets the default."""
+    run_folder(data, folder_name)
+    path = claims_path(data, session)
+    # hooks of parallel subagents run at once: without the lock one claim could undo another
+    with exclusive(path.parent):
+        claims = _claims(path)
+        before = claims.get(str(agent_id))
+        if ceiling is None and claim_folder_name(before) == folder_name:
+            ceiling = claim_ceiling(before)
+        claims[str(agent_id)] = {"folder": folder_name,
+                                 "ceiling": DEFAULT_CEILING if ceiling is None else ceiling}
+        temp = path.with_name("%s.%d.tmp" % (path.name, os.getpid()))
+        _save(temp, claims)
+        os.replace(str(temp), str(path))
+
+
+def claimed_folder(data, session, agent_id):
+    """The run folder the agent claimed, or None. Only a ticket run of this same session counts."""
+    name = claim_folder_name(_claims(claims_path(data, session)).get(str(agent_id)))
+    if not isinstance(name, str) or not re.fullmatch(re.escape(session) + r"--TKT-\d+", name):
+        return None
+    return run_folder(data, name)
+
+
+def claimed_ceiling(data, session, agent_id):
+    """The context ceiling recorded with the agent's claim, or None."""
+    return claim_ceiling(_claims(claims_path(data, session)).get(str(agent_id)))
+
+
 def _save(path, record):
     descriptor = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as file:
@@ -115,7 +201,14 @@ def _save(path, record):
 # --- the hook ----------------------------------------------------------------
 
 def capture(payload, data):
-    folder = run_folder(data, payload.get("session_id"))
+    session, agent = payload.get("session_id"), payload.get("agent_id")
+    if agent:
+        # a subagent shares the session's id: its replies belong only to the ticket run it claimed
+        folder = claimed_folder(data, session, agent)
+        if folder is None:
+            return
+    else:
+        folder = run_folder(data, session)
     if _started(folder) < time.time_ns() - RUN_LASTS:
         return
     config = json.loads((folder / "run.json").read_text(encoding="utf-8"))["config"]
@@ -190,7 +283,7 @@ def _reply(payload):
 # --- reading them back -------------------------------------------------------
 
 SCRIPTS = {"sync": "sync_plan.py", "ticket": "ticket.py", "implement": "implement.py",
-           "refine": "refine.py", "plan": "plan.py"}
+           "refine": "refine.py", "plan": "plan.py", "run": "run.py"}
 
 
 class Replies:

@@ -8,6 +8,9 @@
   },
   "worktrees": ".worktrees",
   "runbookOwner": "<the Owner value of the person who runs runbook steps>",
+  "risk": false,
+  "maxParallel": 3,
+  "contextCeiling": 150000,
   "repos": [
     { "name": "<owner>/<repo>", "defaultBranch": "main" }
   ]
