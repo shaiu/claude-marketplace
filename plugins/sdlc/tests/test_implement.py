@@ -808,6 +808,210 @@ class Report(ImplementHarness):
         self.stops(self.report("RESULT: RESUME\n", session=SESSION), "ticket")
 
 
+class Factory(ImplementHarness):
+    """/sdlc:implement --factory: pick one Ready ticket, claim it, and on any stop hand it back."""
+
+    def agent_row(self, n, **extra):
+        return ticket(n, Owner="Agent", Epic=json.dumps([EPIC]), **extra)
+
+    def pick(self, *rows):
+        self.ok(self.implement("begin", "--phase", "pick"))
+        self.query("tickets", list(rows))
+        return self.ok(self.implement("pick"))
+
+    def claimed(self, row=None):
+        """Pick TKT-12, claim it and let the write land; returns the claim's token."""
+        row = row or self.agent_row(TKT, Order=1)
+        self.assertEqual(self.pick(row)["picked"], "TKT-%d" % TKT)
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "claim"))
+        self.fetch(self.row(Order=1), Run="")
+        claim = self.ok(self.implement("claim"))
+        token = claim["update"]["set"]["Run"]
+        self.write()
+        self.fetch(self.row(Status="In progress", Run=token), Run=token)
+        return token
+
+    def test_picks_the_lowest_order(self):
+        found = self.pick(self.agent_row(21, Order=3), self.agent_row(22, Order=1),
+                          self.agent_row(23, Order=2))
+        self.assertEqual(found["picked"], "TKT-22")
+        self.assertEqual(found["url"], page(22))
+
+    def test_a_tie_goes_to_the_lowest_ticket_id(self):
+        self.assertEqual(self.pick(self.agent_row(31, Order=2), self.agent_row(30, Order=2))["picked"],
+                         "TKT-30")
+
+    def test_a_ticket_with_no_order_comes_after_every_ticket_with_one(self):
+        found = self.pick(self.agent_row(1), self.agent_row(2), self.agent_row(40, Order=9))
+        self.assertEqual(found["picked"], "TKT-40")
+        self.setUp()  # a fresh data folder
+        self.assertEqual(self.pick(self.agent_row(5), self.agent_row(4))["picked"], "TKT-4")
+
+    def test_only_a_ready_task_of_the_agent_in_this_repo_with_its_dependencies_done(self):
+        rows = [
+            self.agent_row(50, Order=1, Status="Refined"),
+            self.agent_row(51, Order=1, Type="Runbook step"),
+            ticket(52, Owner="Shai", Order=1),
+            self.agent_row(53, Order=1, Repo="owner/other"),
+            self.agent_row(54, Order=1, Depends_on=depends(60)),
+            self.agent_row(55, Order=9),
+            ticket(60, status="In review", Owner="Agent", Order=0),
+        ]
+        self.assertEqual(self.pick(*rows)["picked"], "TKT-55")
+
+    def test_a_done_dependency_does_not_block(self):
+        found = self.pick(self.agent_row(54, Order=1, Depends_on=depends(60)),
+                          ticket(60, status="Done", Owner="Agent"))
+        self.assertEqual(found["picked"], "TKT-54")
+
+    def test_a_held_ticket_is_eligible(self):
+        found = self.pick(self.agent_row(70, Order=1, Hold_until="Merge at P2."))
+        self.assertEqual(found["picked"], "TKT-70")
+
+    def test_a_ticket_from_another_epic_is_eligible(self):
+        other = ticket(71, Owner="Agent", Order=1, Epic=json.dumps([page(999)]))
+        self.assertEqual(self.pick(other)["picked"], "TKT-71")
+
+    def test_no_eligible_ticket_exits_0_and_changes_nothing(self):
+        found = self.pick(ticket(80, Owner="Shai"), self.agent_row(81, Status="Backlog"))
+        self.assertIsNone(found["picked"])
+        self.assertFalse(self.gh_calls_made())
+        self.assertEqual(list((self.data / "implement").glob("*")) if (self.data / "implement").exists()
+                         else [], [])
+        self.assertFalse((self.repo / ".worktrees").exists())
+
+    def test_pick_needs_the_tickets_view_first(self):
+        self.ok(self.implement("begin", "--phase", "pick"))
+        self.assertEqual(len(self.needs(self.implement("pick"))), 1)
+
+    def test_the_claim_writes_in_progress_and_a_token_then_the_re_read_confirms_it(self):
+        self.pick(self.agent_row(TKT, Order=1))
+        begun = self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "claim"))
+        self.assertIn(URL, begun["read"][0])
+        self.fetch(self.row(Order=1), Run="")
+        claim = self.ok(self.implement("claim"))
+        self.assertEqual(claim["update"]["url"], URL)
+        self.assertEqual(claim["update"]["set"]["Status"], "In progress")
+        token = claim["update"]["set"]["Run"]
+        self.assertGreaterEqual(len(token), 8)
+        self.assertGreater(claim["wait_seconds"], 0)
+        self.write()
+        self.fetch(self.row(Status="In progress", Run=token), Run=token)
+        self.assertEqual(self.ok(self.implement("check")), {"verified": True, "problems": []})
+
+    def test_a_run_whose_token_is_not_on_the_ticket_backs_off(self):
+        self.pick(self.agent_row(TKT, Order=1))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "claim"))
+        self.fetch(self.row(Order=1), Run="")
+        self.ok(self.implement("claim"))
+        self.write()
+        self.fetch(self.row(Status="In progress", Run="another-run"), Run="another-run")
+        result = self.ok(self.implement("check"))
+        self.assertFalse(result["verified"])
+        self.assertTrue(result["backed_off"])
+        self.assertNotIn("update", result)
+        self.assertEqual(list((self.data / "implement").glob("TKT-*")), [])
+        self.assertFalse(self.gh_calls_made())
+
+    def test_the_claim_refuses_a_ticket_that_is_no_longer_ready(self):
+        self.pick(self.agent_row(TKT, Order=1))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "claim"))
+        self.fetch(self.row(Status="In progress"), Run="")
+        self.stops(self.implement("claim"), "not Ready")
+
+    def test_start_takes_the_ticket_it_claimed(self):
+        token = self.claimed()
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "start"))
+        row = self.row(Status="In progress", Run=token)
+        self.views(row)
+        self.fetch(row, Run=token)
+        start = self.ok(self.implement("start"))
+        self.assertEqual(start["update"], {"url": URL, "set": {"Status": "In progress",
+                                                               "Branch": BRANCH}})
+        self.assertEqual(git("branch", "--show-current", cwd=start["worktree"]), BRANCH)
+
+    def test_start_refuses_an_in_progress_ticket_nobody_claimed_here(self):
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "start"))
+        row = self.row(Status="In progress", Run="someone")
+        self.views(row)
+        self.fetch(row, Run="someone")
+        self.stops(self.implement("start"), "not Ready")
+
+    def test_start_refuses_when_the_ticket_holds_another_token(self):
+        self.claimed()
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "start"))
+        row = self.row(Status="In progress", Run="someone-else")
+        self.views(row)
+        self.fetch(row, Run="someone-else")
+        self.stops(self.implement("start"), "another run")
+
+    def abandoned(self, stdin):
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "abandon"))
+        self.fetch(self.row(Status="In progress"), Run="x")
+        return self.ok(self.implement("abandon", stdin=stdin))
+
+    def test_a_refused_gate_after_the_claim_prints_the_refined_write_and_the_comment(self):
+        token = self.claimed()
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "start"))
+        dep = ticket(13, status="In review")
+        row = self.row(Status="In progress", Run=token, Depends_on=json.dumps([page(13)]))
+        self.views(row, [dep])
+        self.fetch(row, Run=token)
+        self.stops(self.implement("start"), "waits on its dependencies")
+        stop = self.abandoned("STOP: TKT-13 is In review. Send back to refine; I recommend that.\n"
+                              "TO FILE: Fix the retry docs\n")
+        self.assertEqual(stop["update"], {"url": URL, "set": {"Status": "Refined", "Run": None}})
+        self.assertEqual(stop["comment"]["url"], URL)
+        self.assertIn("TKT-13 is In review", stop["comment"]["text"])
+        self.assertIn("Fix the retry docs", stop["comment"]["text"])
+        self.assertNotEqual(stop["update"]["set"]["Status"], "Ready")
+        self.assertFalse((self.data / "implement" / "TKT-12.claim.json").exists())
+        # the write lands: the check confirms Refined and an empty Run
+        self.write()
+        self.fetch(self.row(Status="Refined"), Run="")
+        self.assertEqual(self.ok(self.implement("check")), {"verified": True, "problems": []})
+
+    def test_the_stop_path_after_work_has_started(self):
+        token = self.claimed()
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "start"))
+        row = self.row(Status="In progress", Run=token)
+        self.views(row)
+        self.fetch(row, Run=token)
+        self.ok(self.implement("start"))
+        stop = self.abandoned("STOP: The code contradicts the spec.\nThis wraps.\n")
+        self.assertEqual(stop["update"]["set"], {"Status": "Refined", "Run": None})
+        self.assertIn("The code contradicts the spec. This wraps.", stop["comment"]["text"])
+
+    def test_abandon_needs_a_stop_text(self):
+        self.claimed()
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "abandon"))
+        self.fetch(self.row(Status="In progress"), Run="x")
+        self.stops(self.implement("abandon", stdin="TO FILE: x\n"), "STOP")
+
+    def test_to_file_lines_go_into_the_pull_request_body(self):
+        token = self.claimed()
+        self.ok(self.implement("end"))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "start"))
+        row = self.row(Status="In progress", Run=token)
+        self.views(row)
+        self.fetch(row, Run=token)
+        worktree = self.committed(self.ok(self.implement("start")))
+        self.ok(self.verify(worktree))
+        self.ok(self.implement("begin", "TKT-%d" % TKT, "--phase", "finish"))
+        self.fetch(self.row(Status="In progress", Branch=BRANCH, Run=token), Run=token)
+        self.ok(self.implement("finish", stdin="Added a backoff.\nTO FILE: Retry docs are stale\n"))
+        body = Path(str(self.calls_file) + ".body").read_text()
+        self.assertIn("## To file", body)
+        self.assertIn("- Retry docs are stale", body)
+        self.assertNotIn("TO FILE:", body.split("## What was done")[1].split("## To file")[0])
+
+
 class Phases(ImplementHarness):
     def test_finish_before_start_is_refused(self):
         self.stops(self.implement("begin", "TKT-12", "--phase", "finish"), "not been started")
