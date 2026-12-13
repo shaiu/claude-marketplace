@@ -87,6 +87,8 @@ def config_problems(config):
                 name, "from %d to %d" % (low, high) if high else "of at least %d" % low))
     if "risk" in config and not isinstance(config["risk"], bool):
         problems.append('"risk" must be true or false')
+    if "explainer" in config and not isinstance(config["explainer"], bool):
+        problems.append('"explainer" must be true or false')
     repos = config.get("repos")
     if not isinstance(repos, list) or not repos:
         problems.append('"repos" must list at least one repository')

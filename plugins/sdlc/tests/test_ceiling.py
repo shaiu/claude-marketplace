@@ -153,11 +153,13 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(self.problems(risk=True, maxParallel=10, contextCeiling=50000), [])
         self.assertEqual(self.problems(maxParallel=1), [])
         self.assertEqual(self.problems(), [])
+        self.assertEqual(self.problems(explainer=True), [])
+        self.assertEqual(self.problems(explainer=False), [])
 
     def test_config_rejects_bad_values(self):
         for key, value in (("maxParallel", 0), ("maxParallel", 11), ("maxParallel", True),
                            ("contextCeiling", 1000), ("contextCeiling", True), ("contextCeiling", "150000"),
-                           ("risk", "yes"), ("risk", 1)):
+                           ("risk", "yes"), ("risk", 1), ("explainer", "yes"), ("explainer", 1)):
             problems = self.problems(**{key: value})
             self.assertEqual(len([p for p in problems if '"%s"' % key in p]), 1, (key, value, problems))
 
