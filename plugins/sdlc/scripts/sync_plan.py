@@ -78,7 +78,8 @@ def config_problems(config):
     if (not isinstance(worktrees, str) or not worktrees.strip() or worktrees.startswith(("/", "~"))
             or ".." in worktrees.replace("\\", "/").split("/")):
         problems.append('"worktrees" must be a folder inside the repository, such as ".worktrees"')
-    for name, low, high in (("maxParallel", 1, 10), ("contextCeiling", 50000, None)):
+    for name, low, high in (("maxParallel", 1, 10), ("contextCeiling", 50000, None),
+                            ("dailyRunCap", 1, None)):
         value = config.get(name)
         # bool is an int in Python, but true is not a number of agents or tokens
         if name in config and (not isinstance(value, int) or isinstance(value, bool) or value < low

@@ -11,6 +11,7 @@
   "risk": false,
   "maxParallel": 3,
   "contextCeiling": 150000,
+  "dailyRunCap": 3,
   "explainer": false,
   "repos": [
     { "name": "<owner>/<repo>", "defaultBranch": "main" }
