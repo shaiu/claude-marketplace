@@ -3,11 +3,15 @@
 
     implement.py begin TKT-n --phase start|amend|finish   open a run; prints the reads to make
     implement.py begin --phase pick     factory mode: open a run to choose one Ready ticket
-    implement.py pick     choose it: lowest Order of the eligible tickets (none: exit 0, no change)
+    implement.py pick     choose it: lowest Order of the eligible tickets (none, or the daily run
+                          cap reached: exit 0, no change)
     implement.py begin TKT-n --phase claim, then claim   print the In progress + Run token write;
-                          `check` then backs off ("backed_off") if Run holds another token
+                          the token starts with the UTC date of the pick, which is how runs are
+                          counted against "dailyRunCap"; `check` then backs off ("backed_off") if
+                          Run holds another token
     implement.py begin TKT-n --phase abandon, then abandon   a stop after the claim: print the
-                          Refined + empty Run write and the one Notion comment (STOP and TO FILE on stdin)
+                          Refined write (Run keeps its token, so the run still counts) and the one
+                          Notion comment (STOP and TO FILE on stdin)
     implement.py start    gate the ticket, make its worktree, print the In progress write
     implement.py amend    a change to the ticket, agreed by the user, on stdin as "What: ..." and "Why: ..."
     implement.py verify TKT-n   run the checks (commands on stdin) at the worktree's commit
@@ -55,6 +59,7 @@ TAIL_LINES = 30
 TAIL_CHARS = 3000
 MOST_SUMMARY = 3000
 CLAIM_WAIT = 5  # seconds between the claim's write and the re-read of the ticket
+DAILY_RUN_CAP = 3  # factory runs a day, across every repository, when the config sets none
 TO_FILE = re.compile(r"^\s*TO FILE:\s*(.+?)\s*$", re.IGNORECASE)
 
 
@@ -87,6 +92,22 @@ def gh(*args):
 
 def now():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def today_utc():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def run_token():
+    """A factory run's claim: the UTC date, a dot, then 16 random hex characters. The date is how
+    `pick` counts today's runs from Notion, since a cloud run keeps nothing between runs."""
+    return "%s.%s" % (today_utc(), secrets.token_hex(8))
+
+
+def runs_today(rows):
+    """How many tickets hold a run token dated today, in any repository and any status."""
+    prefix = today_utc() + "."
+    return sum(1 for row in rows if plain(row.get("Run")).startswith(prefix))
 
 
 def version():
@@ -322,6 +343,11 @@ def pick(args):
                    "pick` first.")
     rows = saved.view("tickets", 0)
     here = (origin_repo(main_checkout()) or "").lower()
+    cap = saved.config.get("dailyRunCap", DAILY_RUN_CAP)
+    counted = runs_today(rows)
+    if counted >= cap:
+        return {"picked": None, "reason": "The daily run cap is reached: %d of %d factory runs "
+                                          "today (UTC), across every repository." % (counted, cap)}
     by_id = {page_id(r["url"]): r for r in rows}
     eligible = []
     for row in rows:
@@ -340,7 +366,7 @@ def pick(args):
     url = row["url"].split("?")[0]
     path = claim_path(args.data, number)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    replies._save(path, {"number": number, "url": url, "token": secrets.token_hex(8)})
+    replies._save(path, {"number": number, "url": url, "token": run_token()})
     return {"picked": "TKT-%d" % number, "url": url}
 
 
@@ -361,7 +387,8 @@ def claim(args):
 
 def abandon(args):
     """A factory run stopped after the claim: print the write that hands the ticket back to Refined
-    (never Ready) with Run cleared, and the one comment that says why."""
+    (never Ready), and the one comment that says why. Run keeps the token: the run used the day's
+    usage all the same, so it still counts against the daily run cap."""
     saved, number = opened(args, "abandon")
     state, picked = load_state(args.data, number), load_claim(args.data, number)
     url = (state or picked)["url"]
@@ -380,10 +407,10 @@ def abandon(args):
     if to_file:
         text += "\n\nTO FILE:\n" + "\n".join("- " + line for line in to_file)
     text += "\n\nThe ticket is back in Refined; nobody has set it Ready again."
-    saved.save("expect", {"Status": "Refined", "Run": ""})
+    saved.save("expect", {"Status": "Refined"})
     # the claim file stays until `check` has read the ticket back: it holds the ticket's URL
     return {"ticket": "TKT-%d" % number,
-            "update": {"url": url, "set": {"Status": "Refined", "Run": None}},
+            "update": {"url": url, "set": {"Status": "Refined"}},
             "comment": {"url": url, "text": text}}
 
 

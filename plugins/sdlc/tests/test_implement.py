@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from test_sync_plan import TIMEOUT, APP, CONFIG, EPIC, FETCH, SESSION, UPDATE, Harness, epic_row, page, \
@@ -65,6 +66,19 @@ if args[:2] == ["pr", "create"]:
     sys.exit(0)
 sys.stderr.write("unexpected gh call\n"); sys.exit(1)
 '''
+
+
+def today():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def yesterday():
+    return (datetime.now(timezone.utc).date() - timedelta(days=1)).isoformat()
+
+
+def dated(day):
+    """A run token as `claim` writes it: the UTC date, a dot, then 16 hex characters."""
+    return "%s.0123456789abcdef" % day
 
 
 def git(*args, cwd):
@@ -880,6 +894,43 @@ class Factory(ImplementHarness):
                          else [], [])
         self.assertFalse((self.repo / ".worktrees").exists())
 
+    def test_the_claim_token_starts_with_todays_utc_date(self):
+        token = self.claimed()
+        date, dot, rest = token.partition(".")
+        self.assertEqual((date, dot), (today(), "."))
+        self.assertRegex(rest, r"^[0-9a-f]{16}$")
+
+    def test_the_daily_run_cap_stops_the_pick_and_changes_nothing(self):
+        # three of today's runs (the default cap), in any repository and any status
+        found = self.pick(self.agent_row(21, Order=1),
+                          ticket(30, status="In review", Owner="Agent", Run=dated(today())),
+                          ticket(31, status="Refined", Owner="Agent", Run=dated(today())),
+                          ticket(32, status="Done", Owner="Agent", Repo="owner/other",
+                                 Run=dated(today())))
+        self.assertIsNone(found["picked"])
+        self.assertIn("daily run cap", found["reason"])
+        self.assertIn("3 of 3", found["reason"])
+        self.assertFalse(self.gh_calls_made())
+        self.assertEqual(list((self.data / "implement").glob("*")) if (self.data / "implement").exists()
+                         else [], [])
+
+    def test_below_the_cap_it_picks_as_before(self):
+        found = self.pick(self.agent_row(21, Order=2), self.agent_row(22, Order=1),
+                          ticket(30, status="In review", Owner="Agent", Run=dated(today())),
+                          ticket(31, status="Done", Owner="Agent", Run=dated(today())),
+                          ticket(32, status="Done", Owner="Agent", Run=dated(yesterday())),
+                          ticket(33, status="Done", Owner="Agent", Run=dated(yesterday())),
+                          ticket(34, status="Done", Owner="Agent", Run="0123456789abcdef"))
+        self.assertEqual(found["picked"], "TKT-22")
+
+    def test_the_cap_comes_from_the_config(self):
+        config = dict(CONFIG, dailyRunCap=1)
+        (self.repo / ".claude" / "sdlc.json").write_text(json.dumps(config))
+        found = self.pick(self.agent_row(21, Order=1),
+                          ticket(30, status="Done", Owner="Agent", Run=dated(today())))
+        self.assertIsNone(found["picked"])
+        self.assertIn("1 of 1", found["reason"])
+
     def test_pick_needs_the_tickets_view_first(self):
         self.ok(self.implement("begin", "--phase", "pick"))
         self.assertEqual(len(self.needs(self.implement("pick"))), 1)
@@ -964,14 +1015,15 @@ class Factory(ImplementHarness):
         self.stops(self.implement("start"), "waits on its dependencies")
         stop = self.abandoned("STOP: TKT-13 is In review. Send back to refine; I recommend that.\n"
                               "TO FILE: Fix the retry docs\n")
-        self.assertEqual(stop["update"], {"url": URL, "set": {"Status": "Refined", "Run": None}})
+        # Run keeps the token, so the stopped run still counts against the daily run cap
+        self.assertEqual(stop["update"], {"url": URL, "set": {"Status": "Refined"}})
         self.assertEqual(stop["comment"]["url"], URL)
         self.assertIn("TKT-13 is In review", stop["comment"]["text"])
         self.assertIn("Fix the retry docs", stop["comment"]["text"])
         self.assertNotEqual(stop["update"]["set"]["Status"], "Ready")
-        # the write lands: the check confirms Refined and an empty Run
+        # the write lands: the check confirms Refined, with the token still on the ticket
         self.write()
-        self.fetch(self.row(Status="Refined"), Run="")
+        self.fetch(self.row(Status="Refined", Run=token), Run=token)
         self.assertEqual(self.ok(self.implement("check")), {"verified": True, "problems": []})
         self.assertFalse((self.data / "implement" / "TKT-12.claim.json").exists())
 
@@ -984,7 +1036,7 @@ class Factory(ImplementHarness):
         self.fetch(row, Run=token)
         self.ok(self.implement("start"))
         stop = self.abandoned("STOP: The code contradicts the spec.\nThis wraps.\n")
-        self.assertEqual(stop["update"]["set"], {"Status": "Refined", "Run": None})
+        self.assertEqual(stop["update"]["set"], {"Status": "Refined"})
         self.assertIn("The code contradicts the spec. This wraps.", stop["comment"]["text"])
 
     def test_abandon_needs_a_stop_text(self):

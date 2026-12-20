@@ -7,7 +7,7 @@ This version has six skills:
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
 - `/sdlc:implement` works one Ready ticket to an open pull request, in its own worktree.
-- `/sdlc:implement --factory` (for a routine, with nobody at the keyboard) picks the lowest-Order eligible Ready ticket in the repository, claims it with a run token in a `Run` text property on the Tickets database, and works it to a pull request. On any stop it sets the ticket to Refined, clears `Run` and adds one comment; it never sets Ready.
+- `/sdlc:implement --factory` (for a routine, with nobody at the keyboard) picks the lowest-Order eligible Ready ticket in the repository, claims it with a run token in a `Run` text property on the Tickets database, and works it to a pull request. The token starts with the UTC date, and once today's tokens across every repository reach `dailyRunCap`, it picks nothing. On any stop it sets the ticket to Refined and adds one comment, and keeps the token so the stopped run still counts; it never sets Ready.
 - `/sdlc:refine` refines an epic page, or completes a Backlog ticket's brief and moves it to Refined.
 - `/sdlc:plan` plans one refined epic: the spec and plan as one pull request, then the tickets in Notion.
 - `/sdlc:run` runs an epic's Ready tickets in parallel, each in a background subagent, to open pull requests.
@@ -64,6 +64,7 @@ Copy [config.example.json](config.example.json) to `.claude/sdlc.json` in the re
 - `risk` (optional, default `false`): turn on Risk for `/sdlc:run`. Add the `Risk` and `Risk reason` properties to the tickets database first.
 - `maxParallel` (optional, default `3`, from 1 to 10): how many implementers `/sdlc:run` runs at once.
 - `contextCeiling` (optional, default `150000`, at least `50000`): the context size, in tokens, at which an implementer stops, reports `RESUME` and hands over to a fresh one.
+- `dailyRunCap` (optional, default `3`, at least `1`): how many tickets `/sdlc:implement --factory` claims in one UTC day, counted from the dated tokens in `Run` across every repository, since factory runs share one usage pool. A run that stopped after its claim counts too. Set the same value in every repository's config.
 - `explainer` (optional, default `false`): after a verified refine, `/sdlc:refine` publishes a read-only explainer page of the epic or ticket, as a claude.ai artifact, and gives its link. It costs about 10–15K output tokens a page.
 
 Without a valid config the skill stops.
