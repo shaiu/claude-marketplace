@@ -525,10 +525,10 @@ class PullRequest(PlanHarness):
         files = git("diff", "--name-only", "origin/main..origin/epic-3/plan", cwd=self.repo)
         self.assertEqual(sorted(files.splitlines()), ["epics/EPIC-3/plan.md",
                                                        "epics/EPIC-3/spec.md"])
-        create = [c for c in self.gh_calls() if c[:2] == ["pr", "create"]]
+        create = self.creates()
         self.assertEqual(len(create), 1)
-        self.assertIn("EPIC-3: spec and plan", create[0])
-        self.assertNotIn("--draft", create[0])
+        self.assertEqual(create[0]["title"], "EPIC-3: spec and plan")
+        self.assertNotIn("draft", create[0])
         body = Path(str(self.calls_file) + ".body").read_text()
         self.assertTrue(body.rstrip().endswith("Epic: EPIC-3\nTask: plan"))
         self.assertIn("| `docs` | Document backoff |", body)
@@ -536,7 +536,7 @@ class PullRequest(PlanHarness):
         self.assertIn("Epic: EPIC-3", message)
         # a second run opens nothing new
         self.assertEqual(self.ok(self.plan("pr", "EPIC-3", session=False))["pr"], PR_URL)
-        self.assertEqual(len([c for c in self.gh_calls() if c[:2] == ["pr", "create"]]), 1)
+        self.assertEqual(len(self.creates()), 1)
 
     def test_an_open_pull_request_is_kept(self):
         self.world = {"open": [{"url": "https://github.com/owner/app/pull/5"}]}

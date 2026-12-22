@@ -33,7 +33,9 @@ REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 BRANCH_KEY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.))*")
 PR_URL = re.compile(r"https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)/?")
 SAYS_MERGED = re.compile(r"(?<!not )(?<!n't )\bmerged\b", re.IGNORECASE)
-PR_FIELDS = "number,url,state,isDraft,baseRefName,headRefName,isCrossRepository,mergedAt"
+# a pull request, as the scripts read it: number, url, state (OPEN, MERGED or CLOSED), isDraft,
+# baseRefName, headRefName, isCrossRepository and mergedAt. Built from GitHub's REST answers, because
+# Claude Code cloud sessions, where routines run, refuse GraphQL and with it every `gh pr` command.
 
 
 # --- config ------------------------------------------------------------------
@@ -102,7 +104,7 @@ def config_problems(config):
     return problems
 
 
-# --- GitHub (read only) ------------------------------------------------------
+# --- GitHub ------------------------------------------------------------------
 
 def gh(*args):
     try:
@@ -116,15 +118,46 @@ def gh(*args):
     return json.loads(done.stdout)
 
 
+def rest_pr(raw, repo):
+    """A pull request from GitHub's REST API, in the shape the scripts read."""
+    head = raw.get("head") or {}
+    source = str((head.get("repo") or {}).get("full_name") or "")  # empty: a deleted fork
+    merged = raw.get("merged_at")
+    state = "OPEN" if raw.get("state") == "open" else "MERGED" if merged else "CLOSED"
+    return {"number": int(raw["number"]), "url": raw["html_url"], "state": state,
+            "isDraft": bool(raw.get("draft")), "baseRefName": (raw.get("base") or {}).get("ref"),
+            "headRefName": head.get("ref"), "isCrossRepository": source.lower() != repo.lower(),
+            "mergedAt": merged}
+
+
 def view_pr(repo, number):
-    return gh("pr", "view", str(number), "-R", repo, "--json", PR_FIELDS)
+    return rest_pr(gh("api", "repos/%s/pulls/%d" % (repo, int(number))), repo)
+
+
+def _branch_prs(repo, branch, state):
+    owner = repo.split("/")[0]
+    found = gh("api", "repos/%s/pulls?head=%s:%s&state=%s&per_page=100" % (repo, owner, branch, state))
+    # a fork's branch of the same name, which anyone can open, is never this ticket's
+    return [pr for pr in (rest_pr(raw, repo) for raw in found) if not pr["isCrossRepository"]]
 
 
 def branch_prs(repo, branch):
-    found = gh("pr", "list", "-R", repo, "--head", branch, "--state", "all",
-               "--limit", "100", "--json", PR_FIELDS)
-    # --head also matches a fork's branch of the same name, which anyone can open.
-    return [pr for pr in found if not pr["isCrossRepository"]]
+    """Every pull request from the branch, open or not, from this repository only."""
+    return _branch_prs(repo, branch, "all")
+
+
+def open_prs(repo, branch):
+    """The open pull requests from the branch, from this repository only."""
+    return _branch_prs(repo, branch, "open")
+
+
+def create_pr(repo, base, head, title, body_file, draft=False):
+    """Open a pull request; the body is read from body_file. Returns it in the scripts' shape."""
+    args = ["api", "repos/%s/pulls" % repo, "-X", "POST", "-f", "title=" + title,
+            "-f", "head=" + head, "-f", "base=" + base, "-F", "body=@" + str(body_file)]
+    if draft:
+        args += ["-F", "draft=true"]
+    return rest_pr(gh(*args), repo)
 
 
 def branch_exists(repo, branch):
