@@ -2,7 +2,7 @@
 
 Take work from a Notion epic to merged code, with Notion as the ticket system and Claude Code as the worker.
 
-This version has six skills:
+This version has seven skills:
 
 - `/sdlc:sync` brings ticket statuses and the epic page up to date from GitHub.
 - `/sdlc:ticket` files something noticed mid-session as one Backlog ticket, then gets back to work.
@@ -11,6 +11,7 @@ This version has six skills:
 - `/sdlc:refine` refines an epic page, or completes a Backlog ticket's brief and moves it to Refined.
 - `/sdlc:plan` plans one refined epic: the spec and plan as one pull request, then the tickets in Notion.
 - `/sdlc:run` runs an epic's Ready tickets in parallel, each in a background subagent, to open pull requests.
+- `/sdlc:review [PR]` reviews a pull request on an `epic-<n>/<key>` branch against its ticket's brief and keeps one comment on it with ranked findings. It never approves, requests changes or merges. With no PR named (a routine a pull request event started), it takes the open pull request whose head is the checked-out commit.
 
 ## What it reads and writes
 
@@ -19,13 +20,13 @@ This version has six skills:
 | Reads from Notion | Your epics and tickets databases, and the epic page |
 | Reads from GitHub | Pull requests and branch names, only in the repos your config lists |
 | Writes to Notion | Sync: a ticket's `Status` and `PR`, and dated lines under `## Sync log` on the epic page. Ticket: one new page in your tickets database. Implement: the ticket's `Status`, `Branch` and `PR`, and, only with your yes, an amended brief with a dated line under `## Changes`. Refine: the epic page's refined sections, and, only after your typed yes, its `Done when` or a new epic split from it; or a ticket's brief, `Status`, `Key`, `Owner`, `Repo` and `Acceptance`. Plan: the epic's tickets, created as new pages with their `Depends on` and `Hold until`, a dated line at the end of the epic page, and, only after your yes, a change to the epic's text with a dated line |
-| Writes to GitHub | Implement: pushes the ticket's branch `epic-<n>/<key>` and opens one pull request. Plan: pushes `epic-<n>/plan` and opens one pull request with `epics/EPIC-n/spec.md` and `plan.md`. Sync, ticket and refine write nothing |
+| Writes to GitHub | Implement: pushes the ticket's branch `epic-<n>/<key>` and opens one pull request. Plan: pushes `epic-<n>/plan` and opens one pull request with `epics/EPIC-n/spec.md` and `plan.md`. Review: one comment on the pull request it reviews, edited on a later review. Sync, ticket and refine write nothing |
 | Writes in the repo | Implement: a worktree under `.worktrees/` (or the config's `worktrees`) on the ticket's branch. Plan: a worktree `epic-<n>-plan` there on `epic-<n>/plan`, and the proposed tickets in `epic-<n>-tickets.json` beside it |
 | Runs on your machine | Implement only: the check commands the ticket's `Accepted when` names, in the worktree |
-| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder; deleted when the run ends. For implement, each started ticket's brief, commit and check results in `implement/TKT-n.json` there, for plan, each planned epic's progress in `plan/EPIC-n.json`, and for run, each epic's run state in `run/EPIC-n.json` and each subagent's report in `implement/TKT-n.report.json`, until you delete them |
+| Keeps on your machine | While a skill runs, Notion's replies about your two databases, in the plugin's data folder; deleted when the run ends. For implement, each started ticket's brief, commit and check results in `implement/TKT-n.json` there, for plan, each planned epic's progress in `plan/EPIC-n.json`, and for run, each epic's run state in `run/EPIC-n.json` and each subagent's report in `implement/TKT-n.report.json`, and for review, each reviewed pull request's diff in `review/<owner>-<repo>-<n>.diff`, until you delete them |
 | Never | Merges, deploys, runs a runbook step, or deletes or archives. Only refine changes an epic property (`Done when`), and only after your typed yes |
 
-The rules that decide each change are code (`scripts/sync_plan.py`, `scripts/ticket.py`, `scripts/implement.py`, `scripts/refine.py` and `scripts/plan.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
+The rules that decide each change are code (`scripts/sync_plan.py`, `scripts/ticket.py`, `scripts/implement.py`, `scripts/refine.py`, `scripts/plan.py` and `scripts/review.py`, with tests). Claude makes the Notion calls, but the ticket data does not pass through it: a hook (`scripts/replies.py`) saves each reply as Notion returned it, and the script reads those. The script refuses reads from before the run, and after a write it checks only against reads made after it. The writes themselves are made by Claude; that check is what catches a wrong one.
 
 The hook runs after Notion queries, page fetches, page updates and page creation (and any other tool whose name ends the same way). Unless a run of one of the skills is open in that session it does nothing. It saves only replies about the two databases in your config.
 
@@ -168,6 +169,17 @@ Tickets cannot start until the plan's pull request is merged: implement refuses 
 **Cost.** Each running subagent has its own context and its own model calls, so a run of several tickets costs several times one `/sdlc:implement`, and a High ticket costs more (Opus, plus a review and a fix round). Lower `maxParallel` to spread the cost over time, not to reduce it.
 
 A ticket that is resumed (its subagent hit the context ceiling) is resumed at most twice. After that it is reported as stopped. Nothing is repaired automatically.
+
+## What review does
+
+`/sdlc:review [PR]` reviews one pull request against the ticket it was built for. `scripts/review.py` decides which pull request, which ticket and the one GitHub write; Claude reads the diff and judges it.
+
+1. **Pull request.** The one named (a number, `#n` or its URL in this repository), or, with none, the one open pull request whose head is the checked-out commit. A closed pull request, or one from a fork, stops the review.
+2. **Ticket.** The branch must be `epic-<n>/<key>`: the ticket is the one with that `Key` in EPIC-n. A pull request on any other branch, or a key that matches no ticket or more than one, stops the review with nothing posted. So does a ticket with no `Accepted when`.
+3. **Review.** Claude reads the diff (saved to a file in the plugin's data folder) against the brief, `Accepted when` first, and ranks each finding `must-fix`, `should-fix` or `note`. It does not re-run the checks: implement already did, and the pull request's body shows them.
+4. **One comment.** The first review posts one comment, marked so it can be found again; a later review edits that comment. A finding that looks like it holds a secret is refused, and so is a post after new commits landed since the review began.
+
+It never approves, requests changes, merges or writes to Notion. In a routine, a pull request trigger filtered to head branches starting with `epic-` keeps it to ticket branches.
 
 ## Limits
 
