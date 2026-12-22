@@ -31,10 +31,10 @@ from datetime import date
 from pathlib import Path
 
 import replies
-from implement import (HEADING, PR_LINK, gh, git, main_checkout, origin_repo, plain, run,
+from implement import (HEADING, git, main_checkout, origin_repo, plain, run,
                        section, version, what_and_why)
 from replies import NEEDED, Need, Stop, page_id, relation
-from sync_plan import BRANCH_KEY, load_config
+from sync_plan import BRANCH_KEY, create_pr, load_config, open_prs
 from ticket import FILE_LIKE, as_code, flat, no_secrets
 
 EPIC_ID = re.compile(r"^\s*(?:EPIC-)?(\d+)\s*$", re.IGNORECASE)
@@ -666,8 +666,7 @@ def open_pr(args):
             raise Stop("The branch %s changes %s; it must change exactly %s."
                        % (state["branch"], ", ".join(files) or "nothing", ", ".join(paths)))
         git(worktree, "push", "-q", "-u", "origin", state["branch"])
-        existing = json.loads(gh("pr", "list", "-R", state["repo"], "--head", state["branch"],
-                                 "--state", "open", "--json", "url") or "[]")
+        existing = open_prs(state["repo"], state["branch"])
         if existing:
             url = existing[0]["url"]
             notes.append("A pull request was already open for %s; it was kept." % state["branch"])
@@ -676,15 +675,10 @@ def open_pr(args):
                                              encoding="utf-8") as file:
                 file.write(pr_body(state, config))
             try:
-                out = gh("pr", "create", "-R", state["repo"], "--base", state["default"],
-                         "--head", state["branch"], "--title",
-                         "EPIC-%d: spec and plan" % number, "--body-file", file.name)
+                url = create_pr(state["repo"], state["default"], state["branch"],
+                                "EPIC-%d: spec and plan" % number, file.name)["url"]
             finally:
                 os.unlink(file.name)
-            links = PR_LINK.findall(out)
-            if not links:
-                raise Stop("gh did not print the pull request's URL:\n%s" % out.strip())
-            url = links[-1]
         state["pr"] = url
         save_state(args.data, state)
     return {"epic": "EPIC-%d" % number, "pr": state["pr"], "notes": notes}

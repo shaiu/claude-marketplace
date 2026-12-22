@@ -39,7 +39,7 @@ Changes nothing in production until deployed.
 - `epics/EPIC-3/plan.md`"""
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 args = sys.argv[1:]
 world = json.loads(open(os.environ["FAKE_GH_WORLD"]).read())
 with open(os.environ["FAKE_GH_CALLS"], "a") as log:
@@ -48,10 +48,37 @@ with open(os.environ["FAKE_GH_CALLS"], "a") as log:
 def option(name):
     return args[args.index(name) + 1] if name in args else None
 
+def field(name):
+    """A -f or -F field of a gh api call: its value, or None."""
+    for flag, value in zip(args, args[1:]):
+        if flag in ("-f", "-F") and value.startswith(name + "="):
+            return value[len(name) + 1:]
+    return None
+
 if world.get("fail"):
     sys.stderr.write("HTTP 502\n"); sys.exit(1)
-if args[:2] == ["pr", "list"]:
-    print(json.dumps(world.get("open", []))); sys.exit(0)
+if args[0] == "pr" or "graphql" in args:
+    sys.stderr.write("HTTP 403: GitHub GraphQL is not available from Claude Code sessions\n")
+    sys.exit(1)
+found = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls(\?head=[^&]+&state=open&per_page=100)?", args[1]) \
+    if args[0] == "api" else None
+if found and found.group(2):
+    repo = found.group(1)
+    print(json.dumps([{"number": 5, "html_url": pr["url"], "state": "open",
+                       "draft": bool(pr.get("isDraft")), "base": {"ref": "main"},
+                       "head": {"ref": "x", "repo": {"full_name": repo}}, "merged_at": None}
+                      for pr in world.get("open", [])]))
+    sys.exit(0)
+if found and "-X" in args and args[args.index("-X") + 1] == "POST":
+    body = field("body")
+    with open(os.environ["FAKE_GH_CALLS"] + ".body", "w") as out:
+        out.write(open(body[1:]).read() if body.startswith("@") else body)
+    url = world.get("url", "https://github.com/owner/app/pull/77")
+    print(json.dumps({"number": int(url.rsplit("/", 1)[1]), "html_url": url, "state": "open",
+                      "draft": field("draft") == "true", "base": {"ref": field("base")},
+                      "head": {"ref": field("head"), "repo": {"full_name": found.group(1)}},
+                      "merged_at": None}))
+    sys.exit(0)
 if args[0] == "api":
     # repos/<owner>/<repo>/contents/<path>?ref=<branch>
     found = args[1].split("/", 4)
@@ -59,11 +86,6 @@ if args[0] == "api":
     if "%s/%s:%s:%s" % (found[1], found[2], ref, path) in world.get("files", []):
         sys.exit(0)
     sys.stderr.write("HTTP 404: Not Found\n"); sys.exit(1)
-if args[:2] == ["pr", "create"]:
-    with open(os.environ["FAKE_GH_CALLS"] + ".body", "w") as out:
-        out.write(open(option("--body-file")).read())
-    print("Creating pull request\n" + world.get("url", "https://github.com/owner/app/pull/77"))
-    sys.exit(0)
 sys.stderr.write("unexpected gh call\n"); sys.exit(1)
 '''
 
@@ -188,6 +210,19 @@ class ImplementHarness(Harness):
 
     def gh_calls(self):
         return [json.loads(line) for line in self.calls_file.read_text().splitlines()]
+
+    def creates(self):
+        """Each pull request the script opened, as the REST call's fields (title, head, base, ...)."""
+        made = []
+        for call in self.gh_calls():
+            if call[:1] == ["api"] and call[1].endswith("/pulls") and "POST" in call:
+                fields = {}
+                for flag, value in zip(call, call[1:]):
+                    if flag in ("-f", "-F"):
+                        name, _, given = value.partition("=")
+                        fields[name] = given
+                made.append(fields)
+        return made
 
 
 GIT_PROBE = r'''#!/usr/bin/env python3
@@ -502,11 +537,10 @@ class Finish(ImplementHarness):
         self.assertEqual(result["update"], {"url": URL, "set": {"Status": "In review", "PR": PR_URL}})
         self.assertEqual(git("ls-remote", "--heads", "origin", BRANCH, cwd=self.repo)[:40],
                          git("rev-parse", BRANCH, cwd=self.repo))
-        create = [c for c in self.gh_calls() if c[:2] == ["pr", "create"]][0]
-        self.assertNotIn("--draft", create)
-        self.assertEqual(create[create.index("--title") + 1], "Retry backoff")
-        self.assertEqual(create[create.index("--base") + 1], "main")
-        self.assertEqual(create[create.index("--head") + 1], BRANCH)
+        create = self.creates()[0]
+        self.assertNotIn("draft", create)
+        self.assertEqual((create["title"], create["base"], create["head"]),
+                         ("Retry backoff", "main", BRANCH))
 
     def test_the_body_starts_with_the_brief_and_ends_with_the_trailers(self):
         self.ready_to_finish()
@@ -526,16 +560,15 @@ class Finish(ImplementHarness):
         result = self.ok(self.finishing(**{"Hold until": "Runbook TKT-20 done"}))
         self.assertTrue(result["draft"])
         self.assertEqual(result["update"]["set"]["Status"], "Held")
-        create = [c for c in self.gh_calls() if c[:2] == ["pr", "create"]][0]
-        self.assertIn("--draft", create)
-        self.assertEqual(create[create.index("--title") + 1],
-                         "HOLD until Runbook TKT-20 done: Retry backoff")
+        create = self.creates()[0]
+        self.assertEqual(create["draft"], "true")
+        self.assertEqual(create["title"], "HOLD until Runbook TKT-20 done: Retry backoff")
 
     def test_refuses_without_a_passing_verify(self):
         worktree = self.committed(self.started())
         self.ok(self.verify(worktree, "false\n"))
         self.stops(self.finishing(), "did not pass")
-        self.assertEqual([c for c in self.gh_calls() if c[:2] == ["pr", "create"]], [])
+        self.assertEqual(self.creates(), [])
 
     def test_refuses_a_commit_after_the_verify(self):
         worktree = self.ready_to_finish()
@@ -577,14 +610,14 @@ class Finish(ImplementHarness):
         self.save_world()
         result = self.ok(self.finishing())
         self.assertEqual(result["pr"], PR_URL)
-        self.assertEqual([c for c in self.gh_calls() if c[:2] == ["pr", "create"]], [])
+        self.assertEqual(self.creates(), [])
 
     def test_finishing_again_does_not_open_a_second_pr(self):
         self.ready_to_finish()
         self.ok(self.finishing())
         result = self.ok(self.finishing(status="In review"))
         self.assertEqual(result["pr"], PR_URL)
-        self.assertEqual(len([c for c in self.gh_calls() if c[:2] == ["pr", "create"]]), 1)
+        self.assertEqual(len(self.creates()), 1)
 
     def test_a_brief_changed_since_it_was_read_is_noted(self):
         self.ready_to_finish()

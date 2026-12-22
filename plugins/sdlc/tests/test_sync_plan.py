@@ -41,7 +41,7 @@ CONFIG = {
 }
 
 FAKE_GH = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 args = sys.argv[1:]
 world = json.loads(open(os.environ["FAKE_GH_WORLD"]).read())
 with open(os.environ["FAKE_GH_CALLS"], "a") as log:
@@ -63,13 +63,31 @@ def repo_prs(repo):
     return [dict(pr, url="https://github.com/%s/pull/%d" % (repo, pr["number"]))
             for pr in world["prs"][repo]]
 
-if args[:2] == ["pr", "view"]:
-    for pr in repo_prs(option("-R")):
-        if pr["number"] == int(args[2]):
-            print(json.dumps(pr)); sys.exit(0)
-    fail("no pull requests found")
-if args[:2] == ["pr", "list"]:
-    print(json.dumps([p for p in repo_prs(option("-R")) if p["headRefName"] == option("--head")]))
+def rest(pr, repo):
+    """The pull request as GitHub's REST API returns it."""
+    source = "someone/fork" if pr["isCrossRepository"] else repo
+    return {"number": pr["number"], "html_url": pr["url"],
+            "state": "open" if pr["state"] == "OPEN" else "closed", "draft": pr["isDraft"],
+            "base": {"ref": pr["baseRefName"]},
+            "head": {"ref": pr["headRefName"], "repo": {"full_name": source}},
+            "merged_at": pr["mergedAt"]}
+
+if args[0] == "pr" or "graphql" in args:
+    fail("HTTP 403: GitHub GraphQL is not available from Claude Code sessions; use the REST API")
+found = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls/(\d+)", args[1]) if args[0] == "api" else None
+if found:
+    for pr in repo_prs(found.group(1)):
+        if pr["number"] == int(found.group(2)):
+            print(json.dumps(rest(pr, found.group(1)))); sys.exit(0)
+    fail("HTTP 404: Not Found")
+found = re.fullmatch(r"repos/([^/]+/[^/]+)/pulls\?head=([^:&]+):([^&]+)&state=(all|open)&per_page=100",
+                     args[1]) if args[0] == "api" else None
+if found:
+    repo, owner, branch, state = found.groups()
+    if owner != repo.split("/")[0]:
+        fail("head owner is not the repository's owner")
+    print(json.dumps([rest(p, repo) for p in repo_prs(repo) if p["headRefName"] == branch
+                      and (state == "all" or p["state"] == "OPEN")]))
     sys.exit(0)
 if args[0] == "api":
     parts = args[1].split("/")

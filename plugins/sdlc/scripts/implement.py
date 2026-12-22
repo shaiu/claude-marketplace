@@ -44,7 +44,7 @@ from pathlib import Path
 
 import replies
 from replies import NEEDED, Need, Stop, page_id, relation
-from sync_plan import BRANCH_KEY, load_config
+from sync_plan import BRANCH_KEY, create_pr, load_config, open_prs
 from ticket import GITHUB_REMOTE, as_code, flat, no_secrets, unlink
 
 PLUGIN = Path(__file__).resolve().parent.parent
@@ -53,7 +53,6 @@ HEADING = re.compile(r"^\s*#{1,6}\s+(?:\d+\.\s*)?(.*?)\s*$")
 IN_REPO = re.compile(r"\s+in\s+`([^`/\s]+/[^`/\s]+)`\s*$")
 TICKET_SESSION = re.compile(r"--TKT-(\d+)$")
 RESULTS = ("DONE", "REVIEW", "STOP", "RESUME", "REFUSED")
-PR_LINK = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+")
 CHECK_TIMEOUT = 30 * 60
 TAIL_LINES = 30
 TAIL_CHARS = 3000
@@ -81,13 +80,6 @@ def git(cwd, *args):
     if done.returncode != 0:
         raise Stop("git %s failed: %s" % (" ".join(args), done.stderr.strip()))
     return done.stdout.strip()
-
-
-def gh(*args):
-    done = run(["gh", *args], timeout=120)
-    if done.returncode != 0:
-        raise Stop("gh failed: gh %s\n%s" % (" ".join(args[:2]), done.stderr.strip()))
-    return done.stdout
 
 
 def now():
@@ -772,10 +764,9 @@ def finish(args):
         body = pr_body(state, summary, changed, to_file)
 
         git(worktree, "push", "-q", "-u", "origin", state["branch"])
-        existing = json.loads(gh("pr", "list", "-R", state["repo"], "--head", state["branch"],
-                                 "--state", "open", "--json", "url,isDraft") or "[]")
+        existing = open_prs(state["repo"], state["branch"])
         if existing:
-            url, draft = existing[0]["url"], bool(existing[0].get("isDraft"))
+            url, draft = existing[0]["url"], existing[0]["isDraft"]
             notes.append("A pull request was already open for %s; it was kept, not opened again."
                          % state["branch"])
             if hold and not draft:
@@ -786,15 +777,11 @@ def finish(args):
                                              encoding="utf-8") as file:
                 file.write(body)
             try:
-                command = ["pr", "create", "-R", state["repo"], "--base", state["default"],
-                           "--head", state["branch"], "--title", title, "--body-file", file.name]
-                out = gh(*(command + (["--draft"] if hold else [])))
+                created = create_pr(state["repo"], state["default"], state["branch"], title,
+                                    file.name, draft=bool(hold))
             finally:
                 os.unlink(file.name)
-            links = PR_LINK.findall(out)
-            if not links:
-                raise Stop("gh did not print the pull request's URL:\n%s" % out.strip())
-            url, draft = links[-1], bool(hold)
+            url, draft = created["url"], bool(hold)
         target = "Held" if hold else "In review"
         state.update(pr=url, draft=draft, target=target, summary=summary, notes=notes,
                      to_file=to_file)
