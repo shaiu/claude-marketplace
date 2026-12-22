@@ -13,6 +13,8 @@ This version has seven skills:
 - `/sdlc:run` runs an epic's Ready tickets in parallel, each in a background subagent, to open pull requests.
 - `/sdlc:review [PR]` reviews a pull request on an `epic-<n>/<key>` branch against its ticket's brief and keeps one comment on it with ranked findings. It never approves, requests changes or merges. With no PR named (a routine a pull request event started), it takes the open pull request whose head is the checked-out commit.
 
+To run implement, review and sync unattended as Claude Code routines, see [docs/routines.md](docs/routines.md).
+
 ## What it reads and writes
 
 | | |
